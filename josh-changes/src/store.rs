@@ -112,9 +112,9 @@ pub(crate) fn parse_timestamp(s: Option<&str>) -> gix_actor::date::Time {
 /// overlaid onto the ref tree, committing the result onto the ref. The
 /// overlay is a recursive merge where the value's entries win, so a sparsely
 /// populated struct adds or replaces only the entries it carries and
-/// everything else survives. Deletion is `delete_filtered`; a value that is the
-/// complete content of the filter's scope simply carries every entry.
-/// No-op when nothing changes.
+/// everything else survives. Deletion is `delete_filtered`; use
+/// `replace_filtered` when `data` is a complete snapshot and entries missing
+/// from it must be retracted. No-op when nothing changes.
 pub fn write_filtered<T: serde::Serialize>(
     transaction: &Transaction,
     scope: &ChangesRef,
@@ -137,6 +137,47 @@ pub fn write_filtered<T: serde::Serialize>(
     )
 }
 
+/// Serialize `data` and exactly replace the part of `scope`'s ref selected by
+/// `filter`. Entries absent from `data` are removed from that selection;
+/// everything outside it survives. No-op when nothing changes.
+pub fn replace_filtered<T: serde::Serialize>(
+    transaction: &Transaction,
+    scope: &ChangesRef,
+    filter: josh_core::filter::Filter,
+    data: &T,
+    author: Option<&str>,
+    timestamp: Option<&str>,
+) -> anyhow::Result<()> {
+    let root = value_tree(transaction, data)?;
+    let (prev_commit, base_tree) = scope_base(transaction, scope)?;
+    let replaced = josh_core::filter::unapply(transaction, filter, root, base_tree, None)?;
+    if replaced == base_tree {
+        return Ok(());
+    }
+    commit_tree(
+        transaction,
+        &scope.ref_name(),
+        prev_commit,
+        replaced,
+        author,
+        timestamp,
+        &[],
+    )
+}
+
+/// Serialize a tree-shaped value into git objects without placing it in a ref.
+fn value_tree<T: serde::Serialize>(
+    transaction: &Transaction,
+    data: &T,
+) -> anyhow::Result<gix_hash::ObjectId> {
+    let value = josh_git_serde::to_value(data)?;
+    anyhow::ensure!(
+        matches!(value, GitValue::Tree(_)),
+        "changes-ref writes require a tree-shaped value"
+    );
+    Ok(josh_git_serde::to_tree_oid(transaction.odb(), &value)?)
+}
+
 /// Serialize `data` into git objects and merge the value tree into `scope`'s
 /// ref tree, narrowed by `filter` -- the `write_filtered` front half, without
 /// committing. Returns the ref's tip commit and the merged tree, or `None`
@@ -147,13 +188,7 @@ fn merge_into_ref<T: serde::Serialize>(
     filter: josh_core::filter::Filter,
     data: &T,
 ) -> anyhow::Result<Option<(Option<gix_hash::ObjectId>, gix_hash::ObjectId)>> {
-    let value = josh_git_serde::to_value(data)?;
-    anyhow::ensure!(
-        matches!(value, GitValue::Tree(_)),
-        "changes-ref writes require a tree-shaped value"
-    );
-    let root = josh_git_serde::to_tree_oid(transaction.odb(), &value)?;
-
+    let root = value_tree(transaction, data)?;
     let (prev_commit, base_tree) = scope_base(transaction, scope)?;
 
     let merged = merge_value_tree(transaction, filter, root, base_tree)?;
@@ -365,6 +400,26 @@ pub fn store_diff_data(
     )
 }
 
+/// The paths [`delete_change`] removes for a change: the change's entry
+/// under every core namespace (diffs, votes, comments, and their outbox
+/// counterparts) plus any caller-supplied forge namespaces in
+/// `extra_namespaces`. Exposed so callers can fold per-change deletions into
+/// a single [`delete_filtered`] call of their own.
+pub fn change_paths(change_id: &str, extra_namespaces: &[&str]) -> Vec<std::path::PathBuf> {
+    let encoded = encode_change_id_path(change_id);
+    let core = [
+        DIFFS_PATH,
+        CommentNamespace::Default.path(),
+        CommentNamespace::Outbox.path(),
+        VoteNamespace::Default.path(),
+        VoteNamespace::Outbox.path(),
+    ];
+    core.into_iter()
+        .chain(extra_namespaces.iter().copied())
+        .map(|prefix| std::path::Path::new(prefix).join(&encoded))
+        .collect()
+}
+
 /// Delete all stored data for a change from the given changes ref: the
 /// change's entry under every core namespace (diffs, votes, comments, and
 /// their outbox counterparts) plus any caller-supplied forge namespaces in
@@ -375,20 +430,11 @@ pub fn delete_change(
     scope: &ChangesRef,
     extra_namespaces: &[&str],
 ) -> anyhow::Result<()> {
-    let encoded = encode_change_id_path(change_id);
-    let core = [
-        DIFFS_PATH,
-        CommentNamespace::Default.path(),
-        CommentNamespace::Outbox.path(),
-        VoteNamespace::Default.path(),
-        VoteNamespace::Outbox.path(),
-    ];
-    let paths: Vec<std::path::PathBuf> = core
-        .into_iter()
-        .chain(extra_namespaces.iter().copied())
-        .map(|prefix| std::path::Path::new(prefix).join(&encoded))
-        .collect();
-    delete_filtered(transaction, &paths, scope)?;
+    delete_filtered(
+        transaction,
+        &change_paths(change_id, extra_namespaces),
+        scope,
+    )?;
     Ok(())
 }
 
