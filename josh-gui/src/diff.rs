@@ -51,7 +51,8 @@ fn selected_file_line(items: &[DiffItem], sel: Option<usize>) -> Option<u32> {
 fn load_file_diff(sha: &str, path: &str, context_lines: u32) -> anyhow::Result<Vec<DiffLine>> {
     let transaction = crate::common::open_transaction()?;
     let oid = gix_hash::ObjectId::from_str(sha)?;
-    let patch = josh_core::git::file_patch(&transaction, oid, path, context_lines)?;
+    let patch =
+        josh_core::git::file_patch(&transaction, oid, std::path::Path::new(path), context_lines)?;
     let mut lines = Vec::with_capacity(patch.len());
     let mut old_ln = 0;
     let mut new_ln = 0;
