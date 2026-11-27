@@ -216,99 +216,6 @@ pub fn discover_repository_paths() -> anyhow::Result<RepositoryPaths> {
     })
 }
 
-/// A per-file line-count summary for a commit diff.
-pub struct FileStat {
-    pub path: String,
-    pub adds: usize,
-    pub dels: usize,
-}
-
-/// Compare `commit_oid` with its first parent and count changed lines per path.
-pub fn file_stats(
-    transaction: &crate::cache::Transaction,
-    commit_oid: gix_hash::ObjectId,
-) -> anyhow::Result<Vec<FileStat>> {
-    let oid = commit_oid.to_string();
-    let output = git_stdout(
-        transaction,
-        &[
-            "diff-tree",
-            "--root",
-            "--no-commit-id",
-            "--numstat",
-            "-r",
-            "--no-renames",
-            "-z",
-            &oid,
-        ],
-        &[],
-    )?;
-    let mut files = Vec::new();
-    for record in output
-        .split(|byte| *byte == 0)
-        .filter(|record| !record.is_empty())
-    {
-        let mut fields = record.splitn(3, |byte| *byte == b'\t');
-        let adds = parse_numstat(fields.next())?;
-        let dels = parse_numstat(fields.next())?;
-        let path =
-            String::from_utf8_lossy(fields.next().context("git numstat record has no path")?)
-                .into_owned();
-        files.push(FileStat { path, adds, dels });
-    }
-    Ok(files)
-}
-
-/// One line from a commit's patch, or a hunk header when `origin` is `@`.
-pub struct PatchLine {
-    pub origin: char,
-    pub content: String,
-}
-
-/// Compare `commit_oid` with its first parent and return the patch for `path`.
-pub fn file_patch(
-    transaction: &crate::cache::Transaction,
-    commit_oid: gix_hash::ObjectId,
-    path: &str,
-    context_lines: u32,
-) -> anyhow::Result<Vec<PatchLine>> {
-    let oid = commit_oid.to_string();
-    let unified = format!("--unified={context_lines}");
-    let output = git_stdout(
-        transaction,
-        &[
-            "diff-tree",
-            "--root",
-            "--no-commit-id",
-            "-p",
-            "--no-ext-diff",
-            "--no-renames",
-            &unified,
-            &oid,
-            "--",
-            path,
-        ],
-        &[],
-    )?;
-    let mut in_hunk = false;
-    let mut lines = Vec::new();
-    for line in output.split_inclusive(|byte| *byte == b'\n') {
-        if line.starts_with(b"@@") {
-            in_hunk = true;
-            lines.push(PatchLine {
-                origin: '@',
-                content: String::from_utf8_lossy(line).into_owned(),
-            });
-        } else if in_hunk && let Some((&origin, content)) = line.split_first() {
-            lines.push(PatchLine {
-                origin: origin as char,
-                content: String::from_utf8_lossy(content).into_owned(),
-            });
-        }
-    }
-    Ok(lines)
-}
-
 /// Safely update the worktree to `commit_oid` without overwriting conflicting changes.
 pub fn checkout_commit(
     transaction: &crate::cache::Transaction,
@@ -473,16 +380,6 @@ fn git_stdout(
         .stdout)
 }
 
-fn parse_numstat(field: Option<&[u8]>) -> anyhow::Result<usize> {
-    let field = field.context("git numstat record is incomplete")?;
-    if field == b"-" {
-        return Ok(0);
-    }
-    std::str::from_utf8(field)?
-        .parse()
-        .context("git numstat returned an invalid line count")
-}
-
 /// Resolve the commit selected by Git's `FETCH_HEAD` pseudo-ref.
 pub fn resolve_fetch_head(
     transaction: &crate::cache::Transaction,
@@ -578,53 +475,9 @@ impl FromStr for HeadRef {
 
 #[cfg(test)]
 mod tests {
-    fn signature() -> gix_actor::Signature {
-        gix_actor::Signature {
-            name: "t".into(),
-            email: "t@example.com".into(),
-            time: gix_actor::date::Time {
-                seconds: 0,
-                offset: 0,
-            },
-        }
-    }
+    use crate::git::test_support::{open_transaction, test_repo};
 
-    fn empty_tree(repo: &gix::Repository) -> gix_hash::ObjectId {
-        gix_object::Write::write(
-            &repo.objects,
-            &gix_object::Tree {
-                entries: Vec::new(),
-            },
-        )
-        .unwrap()
-    }
-
-    fn tree_with_file(repo: &gix::Repository, content: &[u8]) -> gix_hash::ObjectId {
-        let blob = josh_gix_ext::write_blob(&repo.objects, content).unwrap();
-        let mut builder = repo.edit_tree(empty_tree(repo)).unwrap();
-        builder
-            .upsert("file", gix::objs::tree::EntryKind::Blob, blob)
-            .unwrap();
-        builder.write().unwrap().detach()
-    }
-
-    fn commit(
-        repo: &gix::Repository,
-        tree: gix_hash::ObjectId,
-        parents: &[gix_hash::ObjectId],
-        message: &str,
-    ) -> gix_hash::ObjectId {
-        let signature = signature();
-        josh_gix_ext::write_commit(
-            &repo.objects,
-            tree,
-            parents,
-            &signature,
-            &signature,
-            message,
-        )
-        .unwrap()
-    }
+    use super::super::test_support::{commit, empty_tree, tree_with_file};
 
     #[test]
     fn resolve_fetch_head_returns_fetched_commit() {
@@ -649,10 +502,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let repo = gix::init(dir.path()).unwrap();
         let commit_id = commit(&repo, empty_tree(&repo), &[], "test");
-        let cache = std::sync::Arc::new(crate::cache::CacheStack::new());
-        let transaction = crate::cache::TransactionContext::new(repo.path(), cache)
-            .open()
-            .unwrap();
+        let transaction = open_transaction(&repo);
         let oid = commit_id.to_string();
 
         assert_eq!(
@@ -675,46 +525,8 @@ mod tests {
     }
 
     #[test]
-    fn file_patch_returns_selected_file_hunks() {
-        let dir = tempfile::tempdir().unwrap();
-        let repo = gix::init(dir.path()).unwrap();
-        let old_tree = tree_with_file(&repo, b"old\n");
-        let parent = commit(&repo, old_tree, &[], "parent");
-        let new_tree = tree_with_file(&repo, b"new\n");
-        let commit = commit(&repo, new_tree, &[parent], "commit");
-
-        let cache = std::sync::Arc::new(crate::cache::CacheStack::new());
-        let transaction = crate::cache::TransactionContext::new(repo.path(), cache)
-            .open()
-            .unwrap();
-        let patch = super::file_patch(&transaction, commit, "file", 3).unwrap();
-
-        assert_eq!(
-            patch
-                .iter()
-                .map(|line| (line.origin, line.content.as_str()))
-                .collect::<Vec<_>>(),
-            vec![('@', "@@ -1 +1 @@\n"), ('-', "old\n"), ('+', "new\n")]
-        );
-        assert_eq!(
-            super::file_stats(&transaction, commit)
-                .unwrap()
-                .into_iter()
-                .map(|stat| (stat.path, stat.adds, stat.dels))
-                .collect::<Vec<_>>(),
-            vec![("file".to_owned(), 1, 1)]
-        );
-        assert!(
-            super::file_patch(&transaction, commit, "missing", 3)
-                .unwrap()
-                .is_empty()
-        );
-    }
-
-    #[test]
     fn worktree_porcelain_preserves_local_changes() {
-        let dir = tempfile::tempdir().unwrap();
-        let repo = gix::init(dir.path()).unwrap();
+        let (dir, repo) = test_repo();
         let path = dir.path().join("file");
 
         let old_tree = tree_with_file(&repo, b"old\n");
@@ -723,10 +535,7 @@ mod tests {
         let new = commit(&repo, new_tree, &[old], "new");
         std::fs::write(repo.path().join("HEAD"), format!("{new}\n")).unwrap();
 
-        let cache = std::sync::Arc::new(crate::cache::CacheStack::new());
-        let transaction = crate::cache::TransactionContext::new(repo.path(), cache)
-            .open()
-            .unwrap();
+        let transaction = open_transaction(&repo);
         super::checkout_commit(&transaction, new).unwrap();
         assert!(!super::has_tracked_changes(&transaction).unwrap());
 
