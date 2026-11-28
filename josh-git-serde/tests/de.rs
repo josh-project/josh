@@ -72,7 +72,7 @@ fn test_number() -> anyhow::Result<()> {
 
     let value = GitValue::Tree(BTreeMap::from([(
         "field1".to_string(),
-        Box::new(GitValue::Blob(u64::MAX.to_le_bytes().to_vec())),
+        Box::new(GitValue::blob_from_str(u64::MAX.to_string())),
     )]));
 
     let my_struct: MyStruct = from_value(&value)?;
@@ -83,6 +83,54 @@ fn test_number() -> anyhow::Result<()> {
     );
 
     Ok(())
+}
+
+#[test]
+fn test_invalid_number() {
+    macro_rules! assert_invalid {
+        ($ty:ty, $text:expr) => {{
+            let err = from_value::<$ty>(&GitValue::blob_from_str($text)).unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains(concat!("invalid ", stringify!($ty), " blob")),
+                "unexpected error for {} {:?}: {err}",
+                stringify!($ty),
+                $text
+            );
+        }};
+    }
+
+    assert_invalid!(i8, "128");
+    assert_invalid!(i8, "-129");
+    assert_invalid!(i16, "32768");
+    assert_invalid!(i16, "-32769");
+    assert_invalid!(i32, "2147483648");
+    assert_invalid!(i32, "-2147483649");
+    assert_invalid!(i64, "9223372036854775808");
+    assert_invalid!(i64, "-9223372036854775809");
+    assert_invalid!(u8, "256");
+    assert_invalid!(u16, "65536");
+    assert_invalid!(u32, "4294967296");
+    assert_invalid!(u64, "18446744073709551616");
+    assert_invalid!(u8, "-1");
+
+    for invalid in ["", "not a number", "1.0", " 1"] {
+        assert_invalid!(u64, invalid);
+    }
+
+    let binary = GitValue::Blob(42u64.to_le_bytes().to_vec());
+    let err = from_value::<u64>(&binary).unwrap_err();
+    assert!(
+        err.to_string().contains("invalid u64 blob"),
+        "unexpected error: {err}"
+    );
+
+    let non_utf8 = GitValue::Blob(vec![0xff]);
+    let err = from_value::<u64>(&non_utf8).unwrap_err();
+    assert!(
+        err.to_string().contains("invalid string blob"),
+        "unexpected error: {err}"
+    );
 }
 
 #[test]

@@ -314,120 +314,88 @@ impl<'de> de::Deserializer<'de> for BlobDeserializer<'de> {
     where
         V: Visitor<'de>,
     {
-        if self.blob.len() == 1 {
-            let mut bytes = [0u8; 1];
-            bytes.copy_from_slice(&self.blob[0..1]);
-            let value = u8::from_le_bytes(bytes);
-
-            visitor.visit_u8(value)
-        } else {
-            Err(SerdeGitError("invalid u8 blob".to_string()))
-        }
+        let value = self
+            .try_str()?
+            .parse::<u8>()
+            .map_err(|_| SerdeGitError("invalid u8 blob".to_string()))?;
+        visitor.visit_u8(value)
     }
 
     fn deserialize_u16<V>(self, visitor: V) -> Result<V::Value, Self::Error>
     where
         V: Visitor<'de>,
     {
-        if self.blob.len() == 2 {
-            let mut bytes = [0u8; 2];
-            bytes.copy_from_slice(&self.blob[0..2]);
-            let value = u16::from_le_bytes(bytes);
-
-            visitor.visit_u16(value)
-        } else {
-            Err(SerdeGitError("invalid u16 blob".to_string()))
-        }
+        let value = self
+            .try_str()?
+            .parse::<u16>()
+            .map_err(|_| SerdeGitError("invalid u16 blob".to_string()))?;
+        visitor.visit_u16(value)
     }
 
     fn deserialize_u32<V>(self, visitor: V) -> Result<V::Value, Self::Error>
     where
         V: Visitor<'de>,
     {
-        if self.blob.len() == 4 {
-            let mut bytes = [0u8; 4];
-            bytes.copy_from_slice(&self.blob[0..4]);
-            let value = u32::from_le_bytes(bytes);
-
-            visitor.visit_u32(value)
-        } else {
-            Err(SerdeGitError("invalid u32 blob".to_string()))
-        }
+        let value = self
+            .try_str()?
+            .parse::<u32>()
+            .map_err(|_| SerdeGitError("invalid u32 blob".to_string()))?;
+        visitor.visit_u32(value)
     }
 
     fn deserialize_u64<V>(self, visitor: V) -> Result<V::Value, Self::Error>
     where
         V: Visitor<'de>,
     {
-        if self.blob.len() == 8 {
-            let mut bytes = [0u8; 8];
-            bytes.copy_from_slice(&self.blob[0..8]);
-            let value = u64::from_le_bytes(bytes);
-
-            visitor.visit_u64(value)
-        } else {
-            Err(SerdeGitError("invalid u64 blob".to_string()))
-        }
+        let value = self
+            .try_str()?
+            .parse::<u64>()
+            .map_err(|_| SerdeGitError("invalid u64 blob".to_string()))?;
+        visitor.visit_u64(value)
     }
 
     fn deserialize_i8<V>(self, visitor: V) -> Result<V::Value, Self::Error>
     where
         V: Visitor<'de>,
     {
-        if self.blob.len() == 1 {
-            let mut bytes = [0u8; 1];
-            bytes.copy_from_slice(&self.blob[0..1]);
-            let value = i8::from_le_bytes(bytes);
-
-            visitor.visit_i8(value)
-        } else {
-            Err(SerdeGitError("invalid i8 blob".to_string()))
-        }
+        let value = self
+            .try_str()?
+            .parse::<i8>()
+            .map_err(|_| SerdeGitError("invalid i8 blob".to_string()))?;
+        visitor.visit_i8(value)
     }
 
     fn deserialize_i16<V>(self, visitor: V) -> Result<V::Value, Self::Error>
     where
         V: Visitor<'de>,
     {
-        if self.blob.len() == 2 {
-            let mut bytes = [0u8; 2];
-            bytes.copy_from_slice(&self.blob[0..2]);
-            let value = i16::from_le_bytes(bytes);
-
-            visitor.visit_i16(value)
-        } else {
-            Err(SerdeGitError("invalid i16 blob".to_string()))
-        }
+        let value = self
+            .try_str()?
+            .parse::<i16>()
+            .map_err(|_| SerdeGitError("invalid i16 blob".to_string()))?;
+        visitor.visit_i16(value)
     }
 
     fn deserialize_i32<V>(self, visitor: V) -> Result<V::Value, Self::Error>
     where
         V: Visitor<'de>,
     {
-        if self.blob.len() == 4 {
-            let mut bytes = [0u8; 4];
-            bytes.copy_from_slice(&self.blob[0..4]);
-            let value = i32::from_le_bytes(bytes);
-
-            visitor.visit_i32(value)
-        } else {
-            Err(SerdeGitError("invalid i32 blob".to_string()))
-        }
+        let value = self
+            .try_str()?
+            .parse::<i32>()
+            .map_err(|_| SerdeGitError("invalid i32 blob".to_string()))?;
+        visitor.visit_i32(value)
     }
 
     fn deserialize_i64<V>(self, visitor: V) -> Result<V::Value, Self::Error>
     where
         V: Visitor<'de>,
     {
-        if self.blob.len() == 8 {
-            let mut bytes = [0u8; 8];
-            bytes.copy_from_slice(&self.blob[0..8]);
-            let value = i64::from_le_bytes(bytes);
-
-            visitor.visit_i64(value)
-        } else {
-            Err(SerdeGitError("invalid i64 blob".to_string()))
-        }
+        let value = self
+            .try_str()?
+            .parse::<i64>()
+            .map_err(|_| SerdeGitError("invalid i64 blob".to_string()))?;
+        visitor.visit_i64(value)
     }
 
     fn deserialize_bool<V>(self, visitor: V) -> Result<V::Value, Self::Error>
