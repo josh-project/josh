@@ -209,8 +209,7 @@ The changes ref holds a minimal `test/<change-id>` entry per discovered
 change (the `gh/` layout's analogue) plus the `diffs/` entries
 `josh changes list` enumerates. With no forge state there is no
 `test_admission/` subtree, so mergeability reads degrade to "unknown".
-AdmissionData's integer fields are little-endian binary blobs, so assert
-structure with --no-contents and spot-check contents with cat-file.
+Assert structure with --no-contents and spot-check contents with cat-file.
 
   $ git-tree-pretty --no-contents refs/josh/remotes/origin/changes/master
   .
@@ -293,12 +292,13 @@ The fetched forge-state ref lands inside the remote's namespace.
   build (no-eol)
 
 required_approvals round-trips from the forge state's decimal string into
-AdmissionData's little-endian u32; fetched_at follows JOSH_COMMIT_TIME.
+AdmissionData's u32; fetched_at follows JOSH_COMMIT_TIME. Both are stored as
+plaintext decimal UTF-8.
 
-  $ git cat-file blob refs/josh/remotes/origin/changes/master:test_admission/required_approvals | od -An -tu1 | tr -d ' \n'; echo
-  1000
-  $ git cat-file blob refs/josh/remotes/origin/changes/master:test_admission/fetched_at | od -An -tu1 | tr -d ' \n'; echo
-  00000000
+  $ git cat-file blob refs/josh/remotes/origin/changes/master:test_admission/required_approvals
+  1 (no-eol)
+  $ git cat-file blob refs/josh/remotes/origin/changes/master:test_admission/fetched_at
+  0 (no-eol)
 
 The read path evaluates the synced state: alpha is green and approved by a
 maintainer, so it is admissible; beta's maintainer changes-requested blocks

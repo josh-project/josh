@@ -2,7 +2,8 @@
 //!
 //! A `Serialize` value becomes a git tree: struct fields and map keys become
 //! child entries at the top level of their tree, scalars become blobs, and an
-//! enum becomes a tree with a single entry keyed by the variant name. No type
+//! enum becomes a tree with a single entry keyed by the variant name. Integer
+//! blobs contain canonical decimal UTF-8. No type
 //! information is carried in-band: the tree's shape is data only, and the
 //! decoding schema alone decides what it means. A `None` in entry position
 //! (struct field, map value) is omitted entirely; `None` at the root has no
