@@ -35,6 +35,28 @@ type ObjectMap = BTreeMap<ObjectId, (Kind, Arc<[u8]>)>;
 /// which keeps the resulting packfile — and hence its checksum-derived name — deterministic.
 pub(crate) type Snapshot = Vec<(ObjectId, Kind, Arc<[u8]>)>;
 
+/// A nonblocking callback invoked after a pack is installed and registered, or when draining a
+/// reader pin makes retired packs reclaimable. Visibility verification and snapshot eviction happen
+/// after installation, so maintenance is also notified when those later steps fail. Implementations
+/// should coalesce notifications with `try_send`; a full or disconnected queue is expected and never
+/// changes the flush or reader result.
+#[derive(Clone)]
+pub struct PackInstalledHook {
+    notify: Arc<dyn Fn() + Send + Sync>,
+}
+
+impl PackInstalledHook {
+    pub fn new(notify: impl Fn() + Send + Sync + 'static) -> Self {
+        Self {
+            notify: Arc::new(notify),
+        }
+    }
+
+    pub(crate) fn notify(&self) {
+        (self.notify)();
+    }
+}
+
 /// `limit` sentinel for an unbounded store, so the limit can be tightened atomically.
 const UNBOUNDED: usize = usize::MAX;
 
@@ -156,6 +178,14 @@ impl MemOdb {
         self.packs.pin()
     }
 
+    pub fn set_pack_installed_hook(&self, hook: Option<PackInstalledHook>) {
+        self.packs.set_pack_installed_hook(hook);
+    }
+
+    pub fn packflow_stats(&self) -> crate::PackflowStats {
+        self.packs.stats()
+    }
+
     pub fn compact(self: &Arc<Self>) -> anyhow::Result<crate::CompactionOutcome> {
         self.compact_with_options(crate::CompactionOptions::default())
     }
@@ -166,6 +196,10 @@ impl MemOdb {
     ) -> anyhow::Result<crate::CompactionOutcome> {
         let stores = self.disk_stores.lock().clone();
         self.packs.compact(&stores, options)
+    }
+
+    pub fn reclaim_retired_packs(&self) -> anyhow::Result<Vec<crate::pack::PackId>> {
+        self.packs.reclaim_retired()
     }
 
     /// Buffer `oid` and return whether the store has now exceeded its size limit, so the caller
@@ -351,6 +385,7 @@ impl MemOdb {
         let outcome = crate::pack::write_snapshot(&self.objects_dir, &snapshot)?;
         if let crate::pack::PackWriteOutcome::Installed(pack) = &outcome {
             self.packs.register_flush(pack.clone())?;
+            self.packs.notify_maintenance();
         }
         loop {
             let stores = self.disk_stores.lock().clone();
@@ -374,6 +409,8 @@ impl MemOdb {
                     inner.size = inner.size.saturating_sub(data.len());
                 }
             }
+            drop(inner);
+            drop(stores_guard);
             return Ok(outcome);
         }
     }
@@ -457,12 +494,17 @@ mod tests {
             .object_store_slots(gix::odb::store::init::Slots::Given(1));
         let repo = gix::ThreadSafeRepository::open_opts(dir.path(), options).unwrap();
         let store = MemOdb::new(None, repo.objects.clone());
+        let (sender, receiver) = std::sync::mpsc::sync_channel(2);
+        store.set_pack_installed_hook(Some(crate::PackInstalledHook::new(move || {
+            let _ = sender.try_send(());
+        })));
 
         store.write(Kind::Blob, b"first pack");
         assert!(matches!(
             store.pack_to_disk().unwrap(),
             crate::pack::PackWriteOutcome::Installed(_)
         ));
+        receiver.try_recv().unwrap();
 
         let second = store.write(Kind::Blob, b"second pack cannot be loaded");
         let error = store.flush().unwrap_err();
@@ -470,6 +512,7 @@ mod tests {
             format!("{error:#}").contains("slotmap turned out to be too small"),
             "unexpected flush error: {error:#}"
         );
+        receiver.try_recv().unwrap();
         assert!(store.contains(&second));
         assert_eq!(
             &*store.get(&second).unwrap().1,
@@ -602,6 +645,81 @@ mod tests {
         private.flush().unwrap();
         assert!(!shared.contains(&behind));
         assert!(disk_blob(dir.path(), behind).is_some());
+    }
+
+    #[test]
+    fn installed_pack_notification_runs_outside_inner_and_registry_locks() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = gix::init(dir.path()).unwrap();
+        let store = MemOdb::new(None, repo.objects.store());
+        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+        let hooked = store.clone();
+        store.set_pack_installed_hook(Some(crate::PackInstalledHook::new(move || {
+            hooked.packflow_stats();
+            assert!(!hooked.inner.read().map.is_empty());
+            let _ = sender.try_send(());
+        })));
+
+        store.write(Kind::Blob, b"notify after visibility and eviction");
+        store.flush().unwrap();
+        receiver
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap();
+
+        store.pack_to_disk().unwrap();
+        assert!(matches!(
+            receiver.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Empty)
+        ));
+    }
+
+    #[test]
+    fn full_and_disconnected_notification_queues_do_not_break_flush() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = gix::init(dir.path()).unwrap();
+        let store = MemOdb::new(None, repo.objects.store());
+        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+        store.set_pack_installed_hook(Some(crate::PackInstalledHook::new(move || {
+            let _ = sender.try_send(());
+        })));
+
+        let first = store.write(Kind::Blob, b"first notification fills the queue");
+        store.flush().unwrap();
+        let second = store.write(Kind::Blob, b"second notification finds it full");
+        store.flush().unwrap();
+        assert_eq!(receiver.try_iter().count(), 1);
+
+        drop(receiver);
+        let third = store.write(Kind::Blob, b"third notification is disconnected");
+        store.flush().unwrap();
+
+        for (oid, expected) in [
+            (first, b"first notification fills the queue".as_slice()),
+            (second, b"second notification finds it full".as_slice()),
+            (third, b"third notification is disconnected".as_slice()),
+        ] {
+            assert_eq!(disk_blob(dir.path(), oid).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn overflow_pack_uses_common_install_notification() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = gix::init(dir.path()).unwrap();
+        let store = MemOdb::new(Some(1), repo.objects.store());
+        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+        store.set_pack_installed_hook(Some(crate::PackInstalledHook::new(move || {
+            let _ = sender.try_send(());
+        })));
+
+        let oid = store.write(Kind::Blob, b"overflow pack notification");
+        receiver
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap();
+        assert_eq!(
+            disk_blob(dir.path(), oid).unwrap(),
+            b"overflow pack notification"
+        );
     }
 
     /// The limit only ever tightens, whatever order attachers ask in, so a shared store honours

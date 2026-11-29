@@ -152,14 +152,19 @@ async fn run_proxy(args: josh_proxy::cli::Args) -> anyhow::Result<i32> {
     let io_thread = tokio::task::spawn_blocking(move || io_thread(io_thread_rx));
 
     let background = !args.no_background;
-    let (housekeeping, housekeeping_request) =
-        josh_proxy::housekeeping::Actor::new(local.clone(), args.gc, background);
-    let housekeeping_shutdown = housekeeping_request.clone();
 
     josh_proxy::service::create_repo(&local, None)?;
     // The proxy serves many concurrent transactions and should keep the cache hot rather than
     // reopen it in the gaps between them, so pin the sled db open for the whole process.
     josh_core::cache::SledCacheBackend::new(&local).pin()?;
+
+    let packflow_config = josh_proxy::housekeeping::PackflowConfig {
+        soft_packs: args.packflow_soft_packs,
+        retry_base: std::time::Duration::from_millis(args.packflow_retry_base_ms),
+        ..Default::default()
+    };
+    let (housekeeping, housekeeping_shutdown) =
+        josh_proxy::housekeeping::Actor::new(local.clone(), args.gc, background, packflow_config)?;
 
     let proxy_service = make_service()
         .port(args.port)
@@ -168,9 +173,6 @@ async fn run_proxy(args: josh_proxy::cli::Args) -> anyhow::Result<i32> {
         .require_auth(args.require_auth)
         .cache_duration(args.cache_duration)
         .io_thread_tx(io_thread_tx)
-        // Request-driven repacks are available whenever gc is enabled; with --no-background
-        // they are the only kind.
-        .maybe_housekeeping_request(args.gc.then_some(housekeeping_request))
         .maybe_filter_prefix(args.filter_prefix)
         .maybe_poll_user(args.poll_user)
         .http_retry(args.http_retry)
