@@ -3828,6 +3828,7 @@ dependencies = [
  "josh-core",
  "josh-gerrit-changes",
  "josh-graphql",
+ "josh-memodb",
  "josh-rpc",
  "josh-templates",
  "juniper",

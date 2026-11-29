@@ -840,6 +840,7 @@ async fn serve_namespace(
     };
 
     let overlay_path = repo_path.join("overlay");
+    let _reader_pin = josh_memodb::registry::pin_reader(overlay_path.join("objects"));
 
     let mut process = tokio::process::Command::new(command)
         .arg(&overlay_path)
@@ -1289,6 +1290,7 @@ async fn call_service(
         temp_ns.clone(),
     );
 
+    let reader_pin = josh_memodb::registry::pin_reader(overlay_path.join("objects"));
     let (response, stream) = async {
         let mut cmd = Command::new("git");
         cmd.arg("http-backend");
@@ -1308,7 +1310,8 @@ async fn call_service(
         cmd.env("JOSH_REPO_UPDATE", serde_json::to_string(&repo_update)?);
         cmd.env("PATH_INFO", parsed_url.pathinfo.clone());
 
-        let (response_builder, stream) = axum_cgi::do_cgi(req, cmd, None).await?;
+        let guard = reader_pin.map(|pin| Box::new(pin) as axum_cgi::CgiGuard);
+        let (response_builder, stream) = axum_cgi::do_cgi(req, cmd, guard).await?;
         Ok::<_, anyhow::Error>((response_builder, stream))
     }
     .instrument(tracing::span!(

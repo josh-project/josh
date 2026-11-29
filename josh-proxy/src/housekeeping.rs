@@ -1,5 +1,5 @@
 use crate::shell;
-use josh_core::cache::CacheStack;
+use josh_core::cache::{CacheStack, TransactionContext};
 use josh_core::housekeeping;
 use std::path::{Path, PathBuf};
 
@@ -117,8 +117,8 @@ async fn execute(
     let cache = cache.clone();
     tokio::task::spawn_blocking(move || match operation {
         Operation::PeriodicMaintenance => run_maintenance(&repo_path, cache),
-        Operation::PeriodicGc => run_repack(&repo_path),
-        Operation::RepackIfNeeded => repack_if_needed(&repo_path),
+        Operation::PeriodicGc => run_repack(&repo_path, cache),
+        Operation::RepackIfNeeded => repack_if_needed(&repo_path, cache),
     })
     .await??;
     Ok(())
@@ -279,7 +279,7 @@ fn repack_needed(object_count: &ParsedCommandResult<CountObjectsOutput>) -> bool
 }
 
 #[tracing::instrument(name = "housekeeping_repack_if_needed", skip_all)]
-fn repack_if_needed(repo_path: &Path) -> anyhow::Result<()> {
+fn repack_if_needed(repo_path: &Path, cache: std::sync::Arc<CacheStack>) -> anyhow::Result<()> {
     let mirror_objects = repo_path.join("mirror").join("objects").canonicalize()?;
     let mirror_objects = mirror_objects.to_str().unwrap();
     let overlay_git_env = [("GIT_ALTERNATE_OBJECT_DIRECTORIES", mirror_objects)];
@@ -293,7 +293,7 @@ fn repack_if_needed(repo_path: &Path) -> anyhow::Result<()> {
     trace_object_count!(object_count, "overlay");
 
     if repack_needed {
-        run_repack(repo_path)?;
+        run_repack(repo_path, cache)?;
     }
     Ok(())
 }
@@ -303,8 +303,6 @@ fn run_maintenance(
     repo_path: &std::path::Path,
     cache: std::sync::Arc<josh_core::cache::CacheStack>,
 ) -> anyhow::Result<()> {
-    use josh_core::cache::TransactionContext;
-
     let transaction_mirror = TransactionContext::new(repo_path.join("mirror"), cache.clone())
         .with_mem_odb_limit(crate::MAX_MEM_PACK_SIZE)
         .open()?;
@@ -354,14 +352,9 @@ fn has_packs(repo_path: &Path) -> bool {
 }
 
 #[tracing::instrument(name = "housekeeping_repack", skip_all)]
-fn run_repack(repo_path: &Path) -> anyhow::Result<()> {
-    const CRUFT_PACK_SIZE: usize = 1024 * 1024 * 64;
-
+fn run_repack(repo_path: &Path, cache: std::sync::Arc<CacheStack>) -> anyhow::Result<()> {
     let mirror_path = repo_path.join("mirror");
     let overlay_path = repo_path.join("overlay");
-    let mirror_objects = mirror_path.join("objects").canonicalize()?;
-    let mirror_objects = mirror_objects.to_str().unwrap();
-    let overlay_git_env = [("GIT_ALTERNATE_OBJECT_DIRECTORIES", mirror_objects)];
 
     trace_command_result!(
         run_command(
@@ -391,37 +384,17 @@ fn run_repack(repo_path: &Path) -> anyhow::Result<()> {
         );
     }
 
-    trace_command_result!(
-        run_command_env(
-            &overlay_path,
-            &[
-                "git",
-                "repack",
-                "-dn",
-                "-l",
-                "--cruft",
-                &format!("--max-cruft-size={}", CRUFT_PACK_SIZE),
-                "--no-write-bitmap-index",
-                "--window-memory=128m",
-                "--threads=4",
-            ],
-            &overlay_git_env
-        ),
-        "overlay",
-        "repack"
+    let transaction_overlay = TransactionContext::new(&overlay_path, cache)
+        .with_mem_odb_limit(crate::MAX_MEM_PACK_SIZE)
+        .open()?;
+    let outcome = transaction_overlay.compact_mem_odb()?;
+    tracing::info!(
+        repo = "overlay",
+        inputs = ?outcome.inputs,
+        output = ?outcome.output,
+        reclaimed = ?outcome.reclaimed,
+        "in_process_compaction"
     );
-
-    if has_packs(&overlay_path) {
-        trace_command_result!(
-            run_command_env(
-                &overlay_path,
-                &["git", "multi-pack-index", "write"],
-                &overlay_git_env
-            ),
-            "overlay",
-            "multi_pack_index"
-        );
-    }
 
     let final_object_count: ParsedCommandResult<CountObjectsOutput> =
         run_command(&mirror_path, &["git", "count-objects", "-v"]).into();
@@ -434,6 +407,48 @@ fn run_repack(repo_path: &Path) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use indoc::indoc;
+
+    #[test]
+    fn overlay_repack_uses_in_process_compaction() {
+        let dir = tempfile::tempdir().unwrap();
+        let mirror = gix::init(dir.path().join("mirror")).unwrap();
+        let overlay = gix::init(dir.path().join("overlay")).unwrap();
+        let store = josh_memodb::registry::shared(None, overlay.objects.store());
+        let first = store.write(gix::object::Kind::Blob, b"overlay input one");
+        store.flush().unwrap();
+        let second = store.write(gix::object::Kind::Blob, b"overlay input two");
+        store.flush().unwrap();
+
+        super::run_repack(
+            dir.path(),
+            std::sync::Arc::new(super::CacheStack::default()),
+        )
+        .unwrap();
+
+        let indices: Vec<_> = std::fs::read_dir(overlay.objects.store().path().join("pack"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.extension().is_some_and(|extension| extension == "idx"))
+            .collect();
+        assert_eq!(indices.len(), 1);
+        assert!(
+            overlay
+                .objects
+                .store()
+                .path()
+                .join("pack/multi-pack-index")
+                .exists()
+        );
+        assert_eq!(
+            overlay.find_object(first).unwrap().data,
+            b"overlay input one"
+        );
+        assert_eq!(
+            overlay.find_object(second).unwrap().data,
+            b"overlay input two"
+        );
+        drop(mirror);
+    }
 
     #[test]
     fn test_parse_count_objects() {
@@ -549,11 +564,14 @@ mod tests {
         init_repo_with_loose_blob(&mirror);
         gix::init_bare(&overlay).unwrap();
 
-        super::run_repack(tmp.path()).unwrap();
+        super::run_repack(
+            tmp.path(),
+            std::sync::Arc::new(super::CacheStack::default()),
+        )
+        .unwrap();
 
         assert!(super::has_packs(&mirror));
         assert!(mirror.join("objects/pack/multi-pack-index").exists());
-        // The overlay has no objects of its own, so no pack or multi-pack-index is written.
         assert!(!super::has_packs(&overlay));
     }
 
@@ -561,14 +579,16 @@ mod tests {
     fn run_repack_continues_after_command_failures() {
         let tmp = tempfile::tempdir().unwrap();
         let mirror = tmp.path().join("mirror");
-        init_repo_with_loose_blob(&mirror);
-        // The overlay directory exists but is not a git repository, so the overlay repack
-        // fails.
-        std::fs::create_dir(tmp.path().join("overlay")).unwrap();
+        std::fs::create_dir(&mirror).unwrap();
+        gix::init_bare(tmp.path().join("overlay")).unwrap();
 
-        super::run_repack(tmp.path()).unwrap();
+        super::run_repack(
+            tmp.path(),
+            std::sync::Arc::new(super::CacheStack::default()),
+        )
+        .unwrap();
 
-        // The mirror was still repacked; the overlay failure was only logged.
-        assert!(super::has_packs(&mirror));
+        // The mirror failure was only logged, and overlay compaction still ran.
+        assert!(!super::has_packs(&mirror));
     }
 }

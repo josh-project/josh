@@ -7,9 +7,10 @@
 //!
 //! * [`enqueue_chunk`] hands the worker a store to pack and returns immediately. It is best-effort
 //!   (fire-and-forget), used from the write path when a store overflows its size limit.
-//! * [`drain`] hands the worker a store and blocks until it is packed and evicted, used at the
-//!   boundaries where the objects must be durable on disk before the caller proceeds: an external
-//!   `git`, and the end of a transaction that published a ref.
+//! * [`drain`] hands the worker a store and blocks until its snapshot is packed, visible through
+//!   the attached disk stores, and evicted. Used at boundaries where objects must be durable
+//!   before the caller proceeds: an external `git`, and the end of a transaction that published a
+//!   ref.
 //!
 //! A single worker processes jobs FIFO, so a store's queued overflow chunks always complete before
 //! its drain — and no two packs are ever written from the same store concurrently. A job carries
@@ -53,7 +54,7 @@ impl Flusher {
                     match job {
                         Job::Chunk { store } => {
                             let packed = match store.pack_to_disk() {
-                                Ok(()) => true,
+                                Ok(_) => true,
                                 Err(e) => {
                                     log::error!("background chunk flush failed: {e}");
                                     false
@@ -62,7 +63,12 @@ impl Flusher {
                             store.finish_chunk(packed);
                         }
                         Job::Drain { store, ack } => {
-                            let _ = ack.send(store.pack_to_disk().map_err(|e| e.to_string()));
+                            let _ = ack.send(
+                                store
+                                    .pack_to_disk()
+                                    .map(|_| ())
+                                    .map_err(|e| format!("{e:#}")),
+                            );
                         }
                     }
                 }
