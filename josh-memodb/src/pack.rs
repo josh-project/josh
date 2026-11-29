@@ -51,7 +51,9 @@ pub(crate) fn objects_dir(repo: &gix::Repository) -> std::path::PathBuf {
 
 /// Compress and write the objects of `snapshot` that are not already present in `objects_dir`
 /// (loose, packed, or via alternates) as a single packfile-plus-index pair in
-/// `objects_dir/pack`. A no-op if every object is already on disk.
+/// `objects_dir/pack`. A no-op if every object is already on disk. Capacity is reserved only after
+/// that filtering and before any pack file is written; the reservation is returned with the outcome
+/// so installation can atomically convert it into registry pressure.
 ///
 /// The pack is deterministic for a given snapshot: entries use the fastest zlib level and are
 /// serialized single-threaded in snapshot order, and the file pair is named after the pack
@@ -60,7 +62,11 @@ pub(crate) fn objects_dir(repo: &gix::Repository) -> std::path::PathBuf {
 pub(crate) fn write_snapshot(
     objects_dir: &Path,
     snapshot: &Snapshot,
-) -> anyhow::Result<PackWriteOutcome> {
+    packs: &std::sync::Arc<crate::packflow::PackRegistry>,
+    reservation: Option<crate::packflow::PackReservation>,
+    wait_for_admission: bool,
+    fail_pack: bool,
+) -> anyhow::Result<(PackWriteOutcome, Option<crate::packflow::PackReservation>)> {
     // A fresh store handle per flush observes every pack written by previous flushes. Misses are
     // the expected case below, and the default refresh mode re-lists the pack directory on every
     // miss — disable it; the first lookup still loads all indices present now, and loose-object
@@ -74,7 +80,17 @@ pub(crate) fn write_snapshot(
         .map(|(oid, kind, data)| (*oid, *kind, data))
         .collect();
     if to_pack.is_empty() {
-        return Ok(PackWriteOutcome::NoNewObjects);
+        return Ok((PackWriteOutcome::NoNewObjects, reservation));
+    }
+    let reservation = match reservation {
+        Some(reservation) => reservation,
+        None if wait_for_admission => packs.reserve()?,
+        None => packs
+            .try_reserve()?
+            .ok_or(crate::packflow::PackAdmissionBlocked)?,
+    };
+    if fail_pack {
+        return Err(anyhow::anyhow!("injected pack write failure"));
     }
     let num_entries = u32::try_from(to_pack.len()).context("mem-odb pack write failed")?;
     let descriptor = write_entries(
@@ -93,7 +109,7 @@ pub(crate) fn write_snapshot(
         }),
         None,
     )?;
-    Ok(PackWriteOutcome::Installed(descriptor))
+    Ok((PackWriteOutcome::Installed(descriptor), Some(reservation)))
 }
 
 pub(crate) fn write_entries(

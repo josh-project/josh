@@ -132,8 +132,19 @@ async fn exercise_graphql(
     for (index, file) in files.iter().enumerate() {
         let query_number = index + 1;
         if let Some(oid) = previous_oid {
-            if let Err(error) = diagnostic_repo.find_object(oid) {
-                eprintln!("overlay diagnostic for GraphQL query {query_number} failed: {error:?}");
+            let diagnostic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                diagnostic_repo.find_object(oid)
+            }));
+            match diagnostic {
+                Ok(Ok(_)) => {}
+                Ok(Err(error)) => {
+                    eprintln!(
+                        "overlay diagnostic for GraphQL query {query_number} failed: {error:?}"
+                    )
+                }
+                Err(_) => eprintln!(
+                    "overlay diagnostic for GraphQL query {query_number} panicked in the 32-slot store"
+                ),
             }
         }
         let previous_tree_filter = previous_tree_oid.map(|oid| format!(":$.={oid}"));
@@ -227,6 +238,17 @@ async fn exercise_graphql(
         }
     }
 
+    let stats = service.overlay.packflow_stats();
+    ensure!(
+        stats.compaction_attempts > 0,
+        "production housekeeping did not compact the overlay: {stats:?}"
+    );
+    ensure!(
+        stats.max_physical_packs
+            <= josh_memodb::DEFAULT_HARD_PACKS + josh_memodb::COMPACTOR_OUTPUT_RESERVE,
+        "overlay exceeded its physical pack bound: {stats:?}"
+    );
+
     if let Some(error) = deferred_flush_error {
         return Err(error);
     }
@@ -234,7 +256,7 @@ async fn exercise_graphql(
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "reproduces gitoxide InsufficientSlots as GraphQL overlay packs accumulate"]
+#[ignore = "long-running 1000-query packflow integration test"]
 async fn graphql_file_queries_survive_overlay_pack_growth() -> anyhow::Result<()> {
     let temp_dir = tempfile::tempdir()?;
     let upstream_dir = temp_dir.path().join("upstream");
@@ -287,6 +309,19 @@ async fn graphql_file_queries_survive_overlay_pack_growth() -> anyhow::Result<()
             .expect("proxy server error");
     });
     server_tasks.0.push(proxy_task);
+
+    let housekeeping = josh_proxy::housekeeping::Actor::new(
+        proxy_dir.clone(),
+        false,
+        josh_proxy::housekeeping::PackflowConfig::default(),
+    )?;
+    let housekeeping_task = tokio::spawn(async move {
+        housekeeping
+            .run()
+            .await
+            .expect("production housekeeping actor failed");
+    });
+    server_tasks.0.push(housekeeping_task);
 
     let proxy_url = format!("http://127.0.0.1:{proxy_port}/~/graphql/repo.git");
     let result = exercise_graphql(
