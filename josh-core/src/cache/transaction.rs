@@ -302,10 +302,9 @@ impl Transaction {
     ) -> Transaction {
         // An ephemeral transaction must not contribute to a store that outlives it, so it
         // buffers privately and reads through to the shared one.
-        let objects_dir = gix_repo.objects.path().to_owned();
-        let shared = josh_memodb::registry::shared(mem_odb_limit, &objects_dir);
+        let shared = josh_memodb::registry::shared(mem_odb_limit, gix_repo.objects.clone());
         let mem_odb = if ephemeral {
-            josh_memodb::MemOdb::chained(mem_odb_limit, objects_dir, shared)
+            josh_memodb::MemOdb::chained(mem_odb_limit, gix_repo.objects.clone(), shared)
         } else {
             shared
         };
@@ -422,6 +421,10 @@ impl Transaction {
             self.apply_pending_refs()?;
         }
         Ok(())
+    }
+
+    pub fn compact_mem_odb(&self) -> anyhow::Result<josh_memodb::CompactionOutcome> {
+        self.mem_odb.compact()
     }
 
     /// Flush this transaction's in-memory objects and publish its pending ref updates, then build
@@ -2099,6 +2102,32 @@ mod tests {
         }
 
         assert!(!dir.path().join("refs/josh/blob").exists());
+    }
+
+    #[test]
+    fn visibility_failure_does_not_publish_ref() {
+        let (dir, context) = test_context();
+        let options = gix::open::Options::isolated()
+            .object_store_slots(gix::odb::store::init::Slots::Given(1));
+        let constrained = gix::ThreadSafeRepository::open_opts(dir.path(), options).unwrap();
+        let mem = josh_memodb::registry::shared(None, constrained.objects.clone());
+        mem.write(gix_object::Kind::Blob, b"first pack");
+        mem.flush().unwrap();
+
+        let transaction = context.open().unwrap();
+        let oid = transaction
+            .odb()
+            .write(gix_object::Kind::Blob, b"invisible second pack");
+        transaction
+            .update_ref("refs/josh/blob", Expected::Absent, oid, "test")
+            .unwrap();
+
+        assert!(transaction.flush_mem_odb().is_err());
+        assert_eq!(
+            &*transaction.odb().read(oid).unwrap().1,
+            b"invisible second pack"
+        );
+        assert!(disk_ref(dir.path(), "refs/josh/blob").is_none());
     }
 
     /// An explicit disk-reader boundary has the same ordering as drop: object first, ref second.
