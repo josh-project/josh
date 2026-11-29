@@ -127,6 +127,46 @@ fn concurrent_flush_survives_and_joins_replacement_midx() {
 }
 
 #[test]
+fn arrival_after_midx_snapshot_survives_without_republishing() {
+    let fixture = Fixture::new();
+    let first = fixture.pack(&[b"first snapshot input"]);
+    let second = fixture.pack(&[b"second snapshot input"]);
+    let pause = fixture.store.packs.pause_after_midx_snapshot();
+    let compactor = {
+        let store = fixture.store.clone();
+        std::thread::spawn(move || store.compact().unwrap())
+    };
+    {
+        let (entered, condition) = &*pause;
+        let mut entered = entered.lock();
+        while !*entered {
+            condition.wait(&mut entered);
+        }
+    }
+    let arrival = fixture.pack(&[b"after MIDX snapshot"]);
+    {
+        let (entered, condition) = &*pause;
+        let mut entered = entered.lock();
+        *entered = false;
+        condition.notify_all();
+    }
+    let outcome = compactor.join().unwrap();
+    let output = outcome.output.unwrap();
+
+    assert_eq!(*fixture.store.packs.test.midx_snapshots.lock(), 1);
+    assert_eq!(outcome.inputs, vec![first.id, second.id]);
+    assert!(arrival.pack_path.exists());
+    assert!(arrival.index_path.exists());
+    let names = midx_names(fixture.repo.objects.store().path());
+    assert!(names.contains(output.index_path.file_name().unwrap().to_str().unwrap()));
+    assert!(!names.contains(arrival.index_path.file_name().unwrap().to_str().unwrap()));
+    assert_eq!(
+        fixture.read(*pack_objects(&arrival).keys().next().unwrap()),
+        b"after MIDX snapshot"
+    );
+}
+
+#[test]
 fn failures_after_output_install_keep_inputs_live_and_retryable() {
     for failure in [FailurePoint::BeforeMidx, FailurePoint::BeforeRefresh] {
         let fixture = Fixture::new();
