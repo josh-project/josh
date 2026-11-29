@@ -46,6 +46,9 @@ impl Shell {
             .envs(env_notrace)
             .env("GIT_DIR", &git_dir);
 
+        let _reader_pin = (*cmd == "git")
+            .then(|| josh_memodb::registry::pin_reader(git_dir.join("objects")))
+            .flatten();
         let output = command
             .output()
             .unwrap_or_else(|e| panic!("failed to execute process: {}\n{}", cmd, e));

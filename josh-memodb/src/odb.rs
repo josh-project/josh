@@ -392,7 +392,7 @@ mod tests {
     fn facade_write_visible_before_flush_durable_after() {
         let dir = tempfile::tempdir().unwrap();
         let repo = gix::init(dir.path()).unwrap();
-        let store = MemOdb::new(None, crate::pack::objects_dir(&repo));
+        let store = MemOdb::new(None, repo.objects.store());
 
         let odb = facade(&store, &repo);
         let oid = odb.write(Kind::Blob, b"facade blob");
@@ -424,7 +424,7 @@ mod tests {
         let repo = gix::init(&dir).unwrap();
         // A loose blob, so it is main-disk-only.
         let on_disk = write_disk_blob(&repo, b"already on disk");
-        let store = MemOdb::new(None, crate::pack::objects_dir(&repo));
+        let store = MemOdb::new(None, repo.objects.store());
 
         let odb = facade(&store, &repo);
         odb.add_alternate(&crate::pack::objects_dir(&mirror))
@@ -451,12 +451,12 @@ mod tests {
         let mirror = gix::init(tmp.path().join("mirror")).unwrap();
         let mirror_dir = crate::pack::objects_dir(&mirror);
         // Packed before the alternate is registered.
-        let mirror_store = MemOdb::new(None, mirror_dir.clone());
+        let mirror_store = MemOdb::new(None, mirror.objects.store());
         let packed = mirror_store.write(Kind::Blob, b"packed in mirror");
         mirror_store.flush().unwrap();
 
         let repo = gix::init(tmp.path().join("overlay")).unwrap();
-        let store = MemOdb::new(None, crate::pack::objects_dir(&repo));
+        let store = MemOdb::new(None, repo.objects.store());
         let odb = facade(&store, &repo);
         odb.add_alternate(&mirror_dir).unwrap();
 
@@ -481,7 +481,7 @@ mod tests {
     fn try_kind_virtualizes_empty_tree() {
         let dir = tempfile::tempdir().unwrap();
         let repo = gix::init(dir.path()).unwrap();
-        let store = MemOdb::new(None, crate::pack::objects_dir(&repo));
+        let store = MemOdb::new(None, repo.objects.store());
         let odb = facade(&store, &repo);
 
         let empty_tree = ObjectId::from_hex(b"4b825dc642cb6eb9a060e54bf8d69288fbee4904").unwrap();
@@ -505,7 +505,7 @@ mod tests {
     fn buffered_objects_resolve_through_the_gix_traits() {
         let dir = tempfile::tempdir().unwrap();
         let repo = gix::init(dir.path()).unwrap();
-        let store = MemOdb::new(None, crate::pack::objects_dir(&repo));
+        let store = MemOdb::new(None, repo.objects.store());
         let odb = facade(&store, &repo);
 
         let oid = odb.write(Kind::Blob, b"facade blob");
@@ -523,7 +523,7 @@ mod tests {
     fn objects_packed_after_the_facade_was_built_are_found() {
         let dir = tempfile::tempdir().unwrap();
         let repo = gix::init(dir.path()).unwrap();
-        let store = MemOdb::new(None, crate::pack::objects_dir(&repo));
+        let store = MemOdb::new(None, repo.objects.store());
         let odb = facade(&store, &repo);
 
         // Miss first, so the store has settled on the packs it found at open.
@@ -531,7 +531,7 @@ mod tests {
             gix_object::compute_hash(gix_hash::Kind::Sha1, Kind::Blob, b"packed later").unwrap();
         assert!(!odb.contains(oid));
 
-        let store2 = MemOdb::new(None, crate::pack::objects_dir(&repo));
+        let store2 = MemOdb::new(None, repo.objects.store());
         let facade2 = facade(&store2, &repo);
         assert_eq!(facade2.write(Kind::Blob, b"packed later"), oid);
         store2.flush().unwrap();
