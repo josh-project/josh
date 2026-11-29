@@ -8,6 +8,7 @@ struct GraphQLHelper {
     cache: std::sync::Arc<CacheStack>,
     ref_prefix: String,
     commit_id: gix_hash::ObjectId,
+    admission_required: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl GraphQLHelper {
@@ -78,13 +79,19 @@ impl GraphQLHelper {
                 )
             };
 
+        let context = josh_graphql::context(transaction, transaction_mirror, false);
         let (res, _errors) = juniper::execute_sync(
             &query,
             None,
             &josh_graphql::graphql::commit_schema(self.commit_id),
             &variables,
-            &josh_graphql::context(transaction, transaction_mirror, false),
+            &context,
         )?;
+        if context.object_production.take_admission_request() {
+            self.admission_required
+                .store(true, std::sync::atomic::Ordering::Release);
+            return Err(josh_graphql::graphql::MemoryAdmissionRequired.into());
+        }
 
         let j = serde_json::to_string(&res)?;
         let j: serde_json::Value = serde_json::from_str(&j)?;
@@ -194,13 +201,17 @@ pub fn render(
                         TransactionContext::new(repo_path, cache.clone()).open()?,
                     )
                 };
+            let context = josh_graphql::context(transaction, transaction_mirror, false);
             let (res, _errors) = juniper::execute_sync(
                 file,
                 None,
                 &josh_graphql::commit_schema(commit_id),
                 &variables,
-                &josh_graphql::context(transaction, transaction_mirror, false),
+                &context,
             )?;
+            if context.object_production.take_admission_request() {
+                return Err(josh_graphql::graphql::MemoryAdmissionRequired.into());
+            }
 
             let j = serde_json::to_string_pretty(&res)?;
             return Ok(Some((j, params)));
@@ -224,6 +235,7 @@ pub fn render(
         transaction.path().to_owned()
     };
 
+    let admission_required = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let mut handlebars = handlebars::Handlebars::new();
     handlebars.register_template_string(path, template)?;
     handlebars.register_helper("concat", Box::new(helpers::concat_helper));
@@ -234,14 +246,97 @@ pub fn render(
             cache,
             ref_prefix: ref_prefix.to_owned(),
             commit_id,
+            admission_required: admission_required.clone(),
         }),
     );
     handlebars.set_strict_mode(true);
 
     let rendered = match handlebars.render(path, &json!(params)) {
         Ok(res) => res,
+        Err(_) if admission_required.load(std::sync::atomic::Ordering::Acquire) => {
+            return Err(josh_graphql::graphql::MemoryAdmissionRequired.into());
+        }
         Err(res) => return Err(anyhow!("{}", res)),
     };
+    if admission_required.load(std::sync::atomic::Ordering::Acquire) {
+        return Err(josh_graphql::graphql::MemoryAdmissionRequired.into());
+    }
 
     Ok(Some((rendered, params)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn embedded_graphql_propagates_memory_admission() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = gix::init_bare(dir.path()).unwrap();
+        let cache = std::sync::Arc::new(CacheStack::new());
+        let transaction = TransactionContext::new(repo.path(), cache.clone())
+            .open()
+            .unwrap();
+        let query = josh_core::objects::write_blob(
+            transaction.odb(),
+            br#"{ rev(filter: ":/sub") { hash } }"#,
+        )
+        .unwrap();
+        let tree = josh_core::filter::tree::insert_oid(
+            transaction.odb(),
+            josh_core::filter::tree::empty_id(),
+            std::path::Path::new("query.graphql"),
+            query,
+            0o100644,
+        )
+        .unwrap();
+        let template = josh_core::objects::write_blob(
+            transaction.odb(),
+            br#"{{graphql file="query.graphql"}}"#,
+        )
+        .unwrap();
+        let tree = josh_core::filter::tree::insert_oid(
+            transaction.odb(),
+            tree,
+            std::path::Path::new("template.hbs"),
+            template,
+            0o100644,
+        )
+        .unwrap();
+        let signature = josh_core::git::josh_actor_signature().unwrap();
+        let commit = josh_core::objects::write_commit(
+            transaction.odb(),
+            tree,
+            &[],
+            &signature,
+            &signature,
+            "templates",
+        )
+        .unwrap();
+        transaction.flush_mem_odb().unwrap();
+        drop(transaction);
+
+        let store = josh_core::memodb::registry::shared(None, repo.objects.store());
+        store
+            .configure_packflow(
+                josh_core::memodb::PackflowOptions {
+                    memory_high_bytes: 1,
+                    ..Default::default()
+                },
+                josh_core::cache::GIX_PACK_SLOTS as usize,
+            )
+            .unwrap();
+        store.write(gix::object::Kind::Blob, b"pressure");
+
+        for query in ["graphql=query.graphql", "render=template.hbs"] {
+            let transaction = TransactionContext::new(repo.path(), cache.clone())
+                .open()
+                .unwrap();
+            let error = render(&transaction, cache.clone(), "", commit, query, false).unwrap_err();
+            assert!(
+                error.is::<josh_graphql::graphql::MemoryAdmissionRequired>(),
+                "unexpected error for {query}: {error:#}"
+            );
+        }
+    }
 }

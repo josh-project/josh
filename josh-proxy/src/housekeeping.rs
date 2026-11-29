@@ -15,6 +15,9 @@ const COMPACTION_RETRY_MAX: Duration = Duration::from_secs(60);
 #[derive(Clone, Debug)]
 pub struct PackflowConfig {
     pub soft_packs: usize,
+    pub hard_packs: usize,
+    pub memory_high_mib: usize,
+    pub admission_timeout: Duration,
     pub compaction: CompactionOptions,
     pub retry_base: Duration,
 }
@@ -23,6 +26,9 @@ impl Default for PackflowConfig {
     fn default() -> Self {
         Self {
             soft_packs: 32,
+            hard_packs: josh_memodb::DEFAULT_HARD_PACKS,
+            memory_high_mib: 1024,
+            admission_timeout: Duration::from_secs(60),
             compaction: CompactionOptions::default(),
             retry_base: Duration::from_secs(1),
         }
@@ -32,8 +38,16 @@ impl Default for PackflowConfig {
 impl PackflowConfig {
     fn validate(&self) -> anyhow::Result<()> {
         anyhow::ensure!(
-            self.soft_packs >= 2,
-            "packflow soft limit must be at least 2"
+            self.soft_packs > 0 && self.soft_packs < self.hard_packs,
+            "packflow limits must satisfy 0 < soft ({}) < hard ({})",
+            self.soft_packs,
+            self.hard_packs
+        );
+        self.options(true)
+            .validate(josh_core::cache::GIX_PACK_SLOTS as usize)?;
+        anyhow::ensure!(
+            self.memory_high_mib.checked_mul(1024 * 1024).is_some(),
+            "packflow memory high-water mark overflows this platform"
         );
         anyhow::ensure!(
             self.compaction.max_inputs >= 2,
@@ -44,6 +58,15 @@ impl PackflowConfig {
             "packflow retry base must be positive"
         );
         Ok(())
+    }
+
+    fn options(&self, maintenance_enabled: bool) -> josh_memodb::PackflowOptions {
+        josh_memodb::PackflowOptions {
+            hard_packs: self.hard_packs,
+            memory_high_bytes: self.memory_high_mib.saturating_mul(1024 * 1024),
+            admission_timeout: self.admission_timeout,
+            maintenance_enabled,
+        }
     }
 }
 
@@ -110,11 +133,11 @@ impl Actor {
         config: PackflowConfig,
     ) -> anyhow::Result<(Self, tokio::sync::mpsc::Sender<Request>)> {
         config.validate()?;
-        let options = gix::open::Options::isolated().object_store_slots(
-            gix::odb::store::init::Slots::Given(josh_core::cache::GIX_PACK_SLOTS),
-        );
-        let overlay = gix::ThreadSafeRepository::open_opts(repo_path.join("overlay"), options)?;
-        let overlay = josh_memodb::registry::shared(None, overlay.objects.clone());
+        let overlay = open_overlay(&repo_path)?;
+        overlay.configure_packflow(
+            config.options(true),
+            josh_core::cache::GIX_PACK_SLOTS as usize,
+        )?;
         Ok(Self::with_store(repo_path, gc, background, overlay, config))
     }
 
@@ -125,6 +148,12 @@ impl Actor {
         overlay: Arc<josh_memodb::MemOdb>,
         config: PackflowConfig,
     ) -> (Self, tokio::sync::mpsc::Sender<Request>) {
+        overlay
+            .configure_packflow(
+                config.options(true),
+                josh_core::cache::GIX_PACK_SLOTS as usize,
+            )
+            .expect("valid packflow test configuration");
         let (sender, receiver) = tokio::sync::mpsc::channel(1);
         let shutdown = sender.clone();
         let disconnected_logged = Arc::new(AtomicBool::new(false));
@@ -167,6 +196,7 @@ impl Actor {
         let mut packflow_task = None;
         let mut reclaim_requested = false;
         let mut retry_at = None;
+        let mut retry_is_failure = false;
         let mut backoff = CompactionBackoff::new(self.config.clone());
 
         loop {
@@ -202,20 +232,30 @@ impl Actor {
                     packflow_task = None;
                     match result {
                         Ok((_, Ok(outcome))) if !outcome.inputs.is_empty() => {
+                            let stats = self.overlay.packflow_stats();
                             tracing::info!(
                                 repo = ?self.repo_path,
                                 inputs = ?outcome.inputs,
                                 output = ?outcome.output,
                                 reclaimed = ?outcome.reclaimed,
-                                logical_packs = self.overlay.packflow_stats().logical_packs,
+                                logical_packs = stats.logical_packs,
+                                physical_packs = stats.physical_packs,
+                                reservations = stats.client_reservations,
+                                hard_pack_waiters = stats.hard_pack_waiters,
+                                retained_bytes = stats.retained_bytes,
+                                memory_waiters = stats.memory_waiters,
                                 "in_process_compaction"
                             );
                             backoff.reset();
                         }
                         Ok((_, Ok(outcome))) if !outcome.reclaimed.is_empty() => {
+                            let stats = self.overlay.packflow_stats();
                             tracing::info!(
                                 repo = ?self.repo_path,
                                 reclaimed = ?outcome.reclaimed,
+                                physical_packs = stats.physical_packs,
+                                hard_pack_waiters = stats.hard_pack_waiters,
+                                oldest_reader_pin_ms = stats.oldest_reader_pin_ms,
                                 "in_process_reclamation"
                             );
                             backoff.reset();
@@ -224,6 +264,7 @@ impl Actor {
                             if compacted && self.overlay.packflow_stats().logical_packs >= self.config.soft_packs {
                                 let delay = backoff.next_delay();
                                 tracing::warn!(repo = ?self.repo_path, ?delay, "overlay compaction found no usable inputs; retrying later");
+                                retry_is_failure = false;
                                 retry_at = Some(tokio::time::Instant::now() + delay);
                             } else {
                                 backoff.reset();
@@ -233,12 +274,14 @@ impl Actor {
                             reclaim_requested |= self.overlay.packflow_stats().retired_packs > 0;
                             let delay = backoff.next_delay();
                             tracing::error!(repo = ?self.repo_path, ?delay, "overlay compaction failed: {error:#}");
+                            retry_is_failure = true;
                             retry_at = Some(tokio::time::Instant::now() + delay);
                         }
                         Err(error) => {
                             reclaim_requested |= self.overlay.packflow_stats().retired_packs > 0;
                             let delay = backoff.next_delay();
                             tracing::error!(repo = ?self.repo_path, ?delay, "overlay compaction task failed: {error}");
+                            retry_is_failure = true;
                             retry_at = Some(tokio::time::Instant::now() + delay);
                         }
                     }
@@ -268,6 +311,9 @@ impl Actor {
                 request = self.receiver.recv(), if notifications_open && packflow_task.is_none() => {
                     match request {
                         Some(Request::Notification) => {
+                            if !retry_is_failure {
+                                retry_at = None;
+                            }
                             reclaim_requested |= self.overlay.packflow_stats().retired_packs > 0;
                         }
                         Some(Request::Shutdown(reply)) => {
@@ -280,6 +326,31 @@ impl Actor {
             }
         }
     }
+}
+
+impl Drop for Actor {
+    fn drop(&mut self) {
+        self.overlay.close_packflow();
+    }
+}
+
+fn open_overlay(repo_path: &Path) -> anyhow::Result<Arc<josh_memodb::MemOdb>> {
+    let options = gix::open::Options::isolated().object_store_slots(
+        gix::odb::store::init::Slots::Given(josh_core::cache::GIX_PACK_SLOTS),
+    );
+    let overlay = gix::ThreadSafeRepository::open_opts(repo_path.join("overlay"), options)?;
+    Ok(josh_memodb::registry::shared(None, overlay.objects.clone()))
+}
+
+pub fn configure_without_maintenance(
+    repo_path: &Path,
+    config: PackflowConfig,
+) -> anyhow::Result<()> {
+    config.validate()?;
+    open_overlay(repo_path)?.configure_packflow(
+        config.options(false),
+        josh_core::cache::GIX_PACK_SLOTS as usize,
+    )
 }
 
 async fn execute(
@@ -600,6 +671,7 @@ mod tests {
                 ..Default::default()
             },
             retry_base: std::time::Duration::from_millis(10),
+            ..Default::default()
         }
     }
 
@@ -712,6 +784,45 @@ mod tests {
         let _ = task.await;
     }
 
+    #[tokio::test]
+    async fn reader_drain_releases_hard_limit_waiter_without_extra_output() {
+        let mut config = test_config();
+        config.soft_packs = 2;
+        config.hard_packs = 2;
+        let (fixture, actor) = Fixture::new(false, config);
+        fixture.pack(b"hard reader one");
+        fixture.pack(b"hard reader two");
+        let pin = fixture.store.reader_pin();
+        let task = tokio::spawn(actor.run());
+        let store = fixture.store.clone();
+        let producer = tokio::task::spawn_blocking(move || {
+            let oid = store.write(gix::object::Kind::Blob, b"hard reader released");
+            store.flush().unwrap();
+            oid
+        });
+        fixture
+            .wait_for(|stats| {
+                stats.physical_packs == 3
+                    && stats.retired_packs == 2
+                    && stats.hard_pack_waiters == 1
+            })
+            .await;
+        drop(pin);
+        let oid = tokio::time::timeout(std::time::Duration::from_secs(10), producer)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            fixture.repo.find_object(oid).unwrap().data,
+            b"hard reader released"
+        );
+        let stats = fixture.store.packflow_stats();
+        assert!(stats.max_physical_packs <= 3, "{stats:?}");
+        assert_eq!(stats.physical_packs, 2);
+        task.abort();
+        let _ = task.await;
+    }
+
     #[test]
     fn disconnected_actor_does_not_break_common_flush() {
         let (fixture, actor) = Fixture::new(false, test_config());
@@ -721,6 +832,175 @@ mod tests {
             fixture.repo.find_object(oid).unwrap().data,
             b"flush after maintenance disconnect"
         );
+    }
+
+    #[tokio::test]
+    async fn automatic_compaction_releases_sustained_overload_at_hard_limit() {
+        let mut config = test_config();
+        config.soft_packs = 2;
+        config.hard_packs = 4;
+        config.compaction.max_inputs = 4;
+        config.admission_timeout = std::time::Duration::from_secs(5);
+        let (fixture, actor) = Fixture::new(false, config);
+        for index in 0..4 {
+            fixture.pack(format!("initial overload {index}").as_bytes());
+        }
+        assert_eq!(fixture.store.packflow_stats().physical_packs, 4);
+        let task = tokio::spawn(actor.run());
+        let store = fixture.store.clone();
+        let producer = tokio::task::spawn_blocking(move || {
+            (0..24)
+                .map(|index| {
+                    let oid = store.write(
+                        gix::object::Kind::Blob,
+                        format!("sustained overload {index}").as_bytes(),
+                    );
+                    store.flush().unwrap();
+                    oid
+                })
+                .collect::<Vec<_>>()
+        });
+        let objects = tokio::time::timeout(std::time::Duration::from_secs(30), producer)
+            .await
+            .unwrap()
+            .unwrap();
+        let stats = fixture.store.packflow_stats();
+        assert!(stats.max_physical_packs <= 5, "{stats:?}");
+        assert!(stats.hard_pack_wait_ms > 0, "{stats:?}");
+        assert_eq!(stats.client_reservations, 0);
+        assert_eq!(stats.hard_pack_waiters, 0);
+        for (index, oid) in objects.into_iter().enumerate() {
+            assert_eq!(
+                fixture.repo.find_object(oid).unwrap().data,
+                format!("sustained overload {index}").as_bytes()
+            );
+        }
+        task.abort();
+        let _ = task.await;
+    }
+
+    #[tokio::test]
+    async fn memory_high_water_waits_while_reads_and_compaction_proceed() {
+        let mut config = test_config();
+        config.soft_packs = 2;
+        config.hard_packs = 2;
+        let (fixture, actor) = Fixture::new(false, config);
+        fixture
+            .store
+            .configure_packflow(
+                josh_memodb::PackflowOptions {
+                    hard_packs: 2,
+                    memory_high_bytes: 1,
+                    admission_timeout: std::time::Duration::from_secs(5),
+                    maintenance_enabled: true,
+                },
+                josh_core::cache::GIX_PACK_SLOTS as usize,
+            )
+            .unwrap();
+        let first = fixture.pack(b"memory read one");
+        fixture.pack(b"memory read two");
+        let buffered = fixture
+            .store
+            .write(gix::object::Kind::Blob, b"memory admission snapshot");
+        fixture.store.pack_in_background();
+        fixture
+            .wait_for(|stats| stats.overflow_chunk_waiting && stats.retained_bytes > 0)
+            .await;
+        assert_eq!(fixture.store.packflow_stats().hard_pack_waiters, 0);
+        let admission = tokio::spawn(fixture.store.clone().wait_for_memory());
+        fixture.wait_for(|stats| stats.memory_waiters == 1).await;
+        assert_eq!(
+            fixture.repo.find_object(first).unwrap().data,
+            b"memory read one"
+        );
+        assert!(fixture.store.contains(&buffered));
+
+        let store = fixture.store.clone();
+        let compaction = tokio::task::spawn_blocking(move || store.compact());
+        tokio::time::timeout(std::time::Duration::from_secs(10), admission)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        compaction.await.unwrap().unwrap();
+        assert_eq!(
+            fixture.repo.find_object(buffered).unwrap().data,
+            b"memory admission snapshot"
+        );
+        assert_eq!(fixture.store.packflow_stats().memory_waiters, 0);
+        drop(actor);
+    }
+
+    #[tokio::test]
+    async fn cancelled_memory_admission_unregisters_and_shutdown_wakes_waiters() {
+        let (fixture, actor) = Fixture::new(false, test_config());
+        fixture
+            .store
+            .configure_packflow(
+                josh_memodb::PackflowOptions {
+                    memory_high_bytes: 1,
+                    admission_timeout: std::time::Duration::from_secs(5),
+                    maintenance_enabled: true,
+                    ..Default::default()
+                },
+                josh_core::cache::GIX_PACK_SLOTS as usize,
+            )
+            .unwrap();
+        fixture
+            .store
+            .write(gix::object::Kind::Blob, b"cancel memory waiter");
+        let admission = tokio::spawn(fixture.store.clone().wait_for_memory());
+        fixture.wait_for(|stats| stats.memory_waiters == 1).await;
+        admission.abort();
+        let _ = admission.await;
+        fixture.wait_for(|stats| stats.memory_waiters == 0).await;
+
+        let admission = tokio::spawn(fixture.store.clone().wait_for_memory());
+        fixture.wait_for(|stats| stats.memory_waiters == 1).await;
+        drop(actor);
+        let error = tokio::time::timeout(std::time::Duration::from_secs(2), admission)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err();
+        assert!(error.to_string().contains("shutting down"));
+    }
+
+    #[tokio::test]
+    async fn memory_admission_rejects_waiters_beyond_the_cap() {
+        let (fixture, actor) = Fixture::new(false, test_config());
+        fixture
+            .store
+            .configure_packflow(
+                josh_memodb::PackflowOptions {
+                    memory_high_bytes: 1,
+                    admission_timeout: std::time::Duration::from_secs(5),
+                    maintenance_enabled: true,
+                    ..Default::default()
+                },
+                josh_core::cache::GIX_PACK_SLOTS as usize,
+            )
+            .unwrap();
+        fixture
+            .store
+            .write(gix::object::Kind::Blob, b"memory waiter cap");
+        let waiters: Vec<_> = (0..1024)
+            .map(|_| tokio::spawn(fixture.store.clone().wait_for_memory()))
+            .collect();
+        fixture.wait_for(|stats| stats.memory_waiters == 1024).await;
+
+        let error = fixture.store.clone().wait_for_memory().await.unwrap_err();
+        assert!(error.to_string().contains("queue is full"), "{error:#}");
+        assert_eq!(fixture.store.packflow_stats().memory_waiters, 1024);
+
+        for waiter in &waiters {
+            waiter.abort();
+        }
+        for waiter in waiters {
+            let _ = waiter.await;
+        }
+        fixture.wait_for(|stats| stats.memory_waiters == 0).await;
+        drop(actor);
     }
 
     #[tokio::test]
@@ -763,11 +1043,19 @@ mod tests {
     }
 
     #[test]
-    fn packflow_config_rejects_unsatisfiable_soft_limit_and_zero_retry() {
+    fn packflow_config_rejects_unsatisfiable_limits_and_zero_retry() {
         let mut config = test_config();
-        config.soft_packs = 1;
+        config.soft_packs = 0;
+        assert!(config.validate().is_err());
+        config.soft_packs = config.hard_packs;
         assert!(config.validate().is_err());
         config.soft_packs = 2;
+        config.hard_packs = josh_core::cache::GIX_PACK_SLOTS as usize;
+        assert!(config.validate().is_err());
+        config.hard_packs = 4;
+        config.memory_high_mib = 0;
+        assert!(config.validate().is_err());
+        config.memory_high_mib = 1024;
         config.retry_base = std::time::Duration::ZERO;
         assert!(config.validate().is_err());
     }

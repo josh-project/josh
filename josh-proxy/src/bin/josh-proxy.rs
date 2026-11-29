@@ -12,12 +12,15 @@ use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-async fn shutdown_signal(shutdown_tx: mpsc::Sender<josh_proxy::housekeeping::Request>) {
+async fn shutdown_signal(shutdown_tx: Option<mpsc::Sender<josh_proxy::housekeeping::Request>>) {
     tokio::signal::ctrl_c()
         .await
         .expect("failed to install CTRL+C signal handler");
     eprintln!("shutdown requested, draining connections (press Ctrl-C again to force quit)");
 
+    let Some(shutdown_tx) = shutdown_tx else {
+        return;
+    };
     let (shutdown_ack_tx, shutdown_ack_rx) = tokio::sync::oneshot::channel();
     if shutdown_tx
         .send(josh_proxy::housekeeping::Request::Shutdown(shutdown_ack_tx))
@@ -160,11 +163,24 @@ async fn run_proxy(args: josh_proxy::cli::Args) -> anyhow::Result<i32> {
 
     let packflow_config = josh_proxy::housekeeping::PackflowConfig {
         soft_packs: args.packflow_soft_packs,
+        hard_packs: args.packflow_hard_packs,
+        memory_high_mib: args.packflow_memory_high_mib,
+        admission_timeout: std::time::Duration::from_millis(args.packflow_admission_timeout_ms),
         retry_base: std::time::Duration::from_millis(args.packflow_retry_base_ms),
         ..Default::default()
     };
-    let (housekeeping, housekeeping_shutdown) =
-        josh_proxy::housekeeping::Actor::new(local.clone(), args.gc, background, packflow_config)?;
+    let (housekeeping, housekeeping_shutdown) = if background || args.gc {
+        let (actor, shutdown) = josh_proxy::housekeeping::Actor::new(
+            local.clone(),
+            args.gc,
+            background,
+            packflow_config,
+        )?;
+        (Some(actor), Some(shutdown))
+    } else {
+        josh_proxy::housekeeping::configure_without_maintenance(&local, packflow_config)?;
+        (None, None)
+    };
 
     let proxy_service = make_service()
         .port(args.port)
@@ -186,7 +202,7 @@ async fn run_proxy(args: josh_proxy::cli::Args) -> anyhow::Result<i32> {
 
     // Housekeeping runs as its own task so that a repack in flight when the shutdown below
     // is requested is awaited instead of being dropped with the select! branch.
-    let mut housekeeping_task = tokio::spawn(housekeeping.run());
+    let mut housekeeping_task = housekeeping.map(|actor| tokio::spawn(actor.run()));
 
     let server_future = async move {
         axum::serve(listener, app)
@@ -197,9 +213,18 @@ async fn run_proxy(args: josh_proxy::cli::Args) -> anyhow::Result<i32> {
 
     eprintln!("Now listening on {}", addr);
 
+    if !background && !args.gc {
+        eprintln!(
+            "Background maintenance and continuous packflow are disabled; client flushes fail explicitly at the hard limit instead of waiting"
+        );
+    }
+
     let wait_for_housekeeping = if background {
+        let task = housekeeping_task
+            .as_mut()
+            .expect("housekeeping runs in background mode");
         tokio::select! {
-            r = &mut housekeeping_task => {
+            r = task => {
                 eprintln!("run_housekeeping exited: {:?}", r);
                 false
             }
@@ -218,8 +243,8 @@ async fn run_proxy(args: josh_proxy::cli::Args) -> anyhow::Result<i32> {
         true
     };
 
-    if wait_for_housekeeping {
-        let r = housekeeping_task.await;
+    if wait_for_housekeeping && let Some(task) = housekeeping_task {
+        let r = task.await;
         eprintln!("run_housekeeping exited: {:?}", r);
     }
 

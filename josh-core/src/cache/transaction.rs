@@ -1115,6 +1115,18 @@ impl Transaction {
         Ok(self.get2(filter, from)?.is_some())
     }
 
+    pub fn get_cached(
+        &self,
+        filter: crate::filter::Filter,
+        from: gix_hash::ObjectId,
+    ) -> anyhow::Result<Option<gix_hash::ObjectId>> {
+        self.get2(filter, from)
+    }
+
+    pub fn memory_pressure(&self) -> bool {
+        self.mem_odb.memory_pressure()
+    }
+
     pub fn get(
         &self,
         filter: crate::filter::Filter,

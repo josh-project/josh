@@ -3772,6 +3772,7 @@ version = "26.12.4"
 dependencies = [
  "anyhow",
  "chrono",
+ "gix",
  "gix-hash",
  "gix-object",
  "glob",
@@ -3783,6 +3784,7 @@ dependencies = [
  "serde_json",
  "serde_yaml",
  "strfmt",
+ "tempfile",
  "toml",
  "tracing",
 ]
@@ -3929,12 +3931,14 @@ version = "26.12.4"
 dependencies = [
  "anyhow",
  "form_urlencoded",
+ "gix",
  "gix-hash",
  "handlebars",
  "josh-core",
  "josh-graphql",
  "juniper",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]

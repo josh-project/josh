@@ -17,7 +17,11 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+#[cfg(test)]
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::task::{Context as TaskContext, Poll};
+use std::time::Instant;
 
 use anyhow::{Context, anyhow};
 use parking_lot::{Mutex, RwLock};
@@ -67,11 +71,51 @@ struct Inner {
     size: usize,
 }
 
+#[derive(Default)]
+struct ChunkState {
+    in_flight: bool,
+    waiting_for_capacity: bool,
+}
+
 /// An in-memory object store. Obtain the store of a repository with
 /// [`crate::registry::shared`], or an unregistered one with [`MemOdb::new`] /
 /// [`MemOdb::chained`]; drain it to disk with [`MemOdb::flush`]. When a limit is set, the store
 /// also enqueues a background pack from the write path as soon as the buffered data exceeds it
 /// (see [`MemOdb::enqueue_chunk`]).
+pub struct MemoryAdmission {
+    store: Arc<MemOdb>,
+    waiter: Option<u64>,
+    started: Option<Instant>,
+    observed_generation: u64,
+}
+
+impl std::future::Future for MemoryAdmission {
+    type Output = anyhow::Result<()>;
+
+    fn poll(
+        mut self: std::pin::Pin<&mut Self>,
+        context: &mut TaskContext<'_>,
+    ) -> Poll<Self::Output> {
+        let this = &mut *self;
+        let retained_bytes = this.store.inner.read().size;
+        this.store.packs.poll_memory_admission(
+            retained_bytes,
+            &mut this.waiter,
+            &mut this.started,
+            &mut this.observed_generation,
+            context.waker(),
+        )
+    }
+}
+
+impl Drop for MemoryAdmission {
+    fn drop(&mut self) {
+        self.store
+            .packs
+            .cancel_memory_admission(self.waiter, self.started);
+    }
+}
+
 pub struct MemOdb {
     inner: RwLock<Inner>,
     /// The tightest buffered-data bound any attacher asked for, [`UNBOUNDED`] when none did. A
@@ -85,10 +129,8 @@ pub struct MemOdb {
     disk_stores: Mutex<Vec<OwnShared<gix_odb::Store>>>,
     pub(crate) packs: Arc<crate::packflow::PackRegistry>,
     failed_attachment_pins: Mutex<Vec<crate::ReaderPin>>,
-    /// Set while an overflow chunk is queued on or running in the background flusher, so the write
-    /// path does not pile up redundant chunk requests every time the store crosses its limit.
-    /// Cleared by the flusher once the chunk has packed and evicted.
-    chunk_in_flight: AtomicBool,
+    /// Coalesces overflow requests and remembers a hard-limited chunk until capacity is released.
+    chunk: Mutex<ChunkState>,
     /// Held for the duration of a pack, so two packers never snapshot and evict the same store
     /// concurrently. The flusher thread serialises its own jobs, but [`crate::FlushGuard`] packs
     /// inline at process exit and would otherwise race it.
@@ -96,6 +138,8 @@ pub struct MemOdb {
     /// Consulted on a read miss, for stores that must not contribute their own objects to the
     /// repository's registered store but must still see what it holds (see [`MemOdb::chained`]).
     read_through: Option<Arc<MemOdb>>,
+    #[cfg(test)]
+    fail_next_pack: AtomicBool,
 }
 
 impl MemOdb {
@@ -125,7 +169,7 @@ impl MemOdb {
         disk: OwnShared<gix_odb::Store>,
         read_through: Option<Arc<MemOdb>>,
     ) -> Arc<MemOdb> {
-        Arc::new(MemOdb {
+        let store = Arc::new(MemOdb {
             inner: RwLock::new(Inner {
                 map: Default::default(),
                 size: 0,
@@ -135,10 +179,21 @@ impl MemOdb {
             packs: crate::packflow::PackRegistry::new(disk.path().to_owned()),
             failed_attachment_pins: Mutex::new(Vec::new()),
             disk_stores: Mutex::new(vec![disk]),
-            chunk_in_flight: AtomicBool::new(false),
+            chunk: Mutex::new(ChunkState::default()),
             pack_lock: Mutex::new(()),
             read_through,
-        })
+            #[cfg(test)]
+            fail_next_pack: AtomicBool::new(false),
+        });
+        let weak = Arc::downgrade(&store);
+        store
+            .packs
+            .set_overflow_retry_hook(Some(crate::packflow::OverflowRetryHook::new(move || {
+                if let Some(store) = weak.upgrade() {
+                    store.retry_overflow();
+                }
+            })));
+        store
     }
 
     pub(crate) fn attach_disk_store(&self, disk: OwnShared<gix_odb::Store>) {
@@ -149,6 +204,7 @@ impl MemOdb {
             }
             stores.push(disk.clone());
         }
+        let _visibility = self.packs.visibility_lock();
         let mut pins = Vec::new();
         loop {
             pins.push(self.packs.pin());
@@ -182,8 +238,45 @@ impl MemOdb {
         self.packs.set_pack_installed_hook(hook);
     }
 
+    pub fn configure_packflow(
+        &self,
+        options: crate::PackflowOptions,
+        slot_capacity: usize,
+    ) -> anyhow::Result<()> {
+        self.packs.configure(options, slot_capacity)
+    }
+
+    pub fn close_packflow(&self) {
+        self.packs.close();
+    }
+
     pub fn packflow_stats(&self) -> crate::PackflowStats {
-        self.packs.stats()
+        let mut stats = self.packs.stats();
+        let inner = self.inner.read();
+        stats.retained_objects = inner.map.len();
+        stats.retained_bytes = inner.size;
+        drop(inner);
+        let chunk = self.chunk.lock();
+        stats.overflow_chunk_queued = chunk.in_flight;
+        stats.overflow_chunk_waiting = chunk.waiting_for_capacity;
+        stats
+    }
+
+    pub fn memory_pressure(&self) -> bool {
+        self.packs.memory_pressure(self.inner.read().size)
+    }
+
+    pub fn packflow_admission_timeout(&self) -> std::time::Duration {
+        self.packs.admission_timeout()
+    }
+
+    pub fn wait_for_memory(self: &Arc<Self>) -> MemoryAdmission {
+        MemoryAdmission {
+            store: self.clone(),
+            waiter: None,
+            started: None,
+            observed_generation: 0,
+        }
     }
 
     pub fn compact(self: &Arc<Self>) -> anyhow::Result<crate::CompactionOutcome> {
@@ -295,11 +388,15 @@ impl MemOdb {
     }
 
     /// Enqueue a best-effort background pack of this store, called from the ODB `write` path when the
-    /// store overflows its size limit. `chunk_in_flight` collapses the burst of overflowing writes
+    /// store overflows its size limit. The chunk state collapses the burst of overflowing writes
     /// that follow into a single queued chunk.
     fn enqueue_chunk(self: &Arc<Self>) {
-        if self.chunk_in_flight.swap(true, Ordering::AcqRel) {
-            return;
+        {
+            let mut chunk = self.chunk.lock();
+            if chunk.in_flight {
+                return;
+            }
+            chunk.in_flight = true;
         }
         crate::flusher::enqueue_chunk(self.clone());
     }
@@ -307,10 +404,25 @@ impl MemOdb {
     /// Release the in-flight guard after a background chunk. A write can overflow after the worker
     /// snapshots the store but before it releases the guard; check the remaining size after the
     /// release so that write still schedules the next chunk. Failed packs wait for a later write or
-    /// explicit drain instead of retrying in a hot loop.
-    pub(crate) fn finish_chunk(self: &Arc<Self>, packed: bool) {
-        self.chunk_in_flight.store(false, Ordering::Release);
+    /// explicit drain; hard-limited packs additionally wait for a capacity-release notification.
+    pub(crate) fn finish_chunk(self: &Arc<Self>, packed: bool, admission_blocked: bool) {
+        {
+            let mut chunk = self.chunk.lock();
+            chunk.in_flight = false;
+            chunk.waiting_for_capacity = admission_blocked;
+        }
         if packed && self.inner.read().size > self.limit.load(Ordering::Acquire) {
+            self.enqueue_chunk();
+        }
+    }
+
+    fn retry_overflow(self: &Arc<Self>) {
+        let retry = {
+            let chunk = self.chunk.lock();
+            chunk.waiting_for_capacity
+                || self.inner.read().size > self.limit.load(Ordering::Acquire)
+        };
+        if retry {
             self.enqueue_chunk();
         }
     }
@@ -326,6 +438,7 @@ impl MemOdb {
             crate::pack::PackWriteOutcome::NoNewObjects => "previously durable objects".to_owned(),
         };
         for store in stores {
+            crate::packflow::refresh_store(store)?;
             let handle = store.to_handle();
             let mut buffer = Vec::new();
             for (oid, kind, data) in snapshot {
@@ -338,8 +451,19 @@ impl MemOdb {
                         )
                     })?
                     .ok_or_else(|| {
+                        let diagnostics = match outcome {
+                            crate::pack::PackWriteOutcome::Installed(pack) => format!(
+                                "pack_exists={}, index_exists={}, stats={:?}",
+                                pack.pack_path.exists(),
+                                pack.index_path.exists(),
+                                self.packflow_stats()
+                            ),
+                            crate::pack::PackWriteOutcome::NoNewObjects => {
+                                format!("stats={:?}", self.packflow_stats())
+                            }
+                        };
                         anyhow!(
-                            "mem-odb visibility check found no {location} object {oid} in store {}",
+                            "mem-odb visibility check found no {location} object {oid} in store {} ({diagnostics})",
                             store.path().display()
                         )
                     })?;
@@ -354,14 +478,50 @@ impl MemOdb {
         Ok(())
     }
 
+    #[cfg(test)]
+    pub(crate) fn fail_next_pack(&self) {
+        self.fail_next_pack.store(true, Ordering::Release);
+    }
+
     /// Pack this store's currently-buffered objects and evict them only after every attached
     /// long-lived disk store can read the snapshot. Runs on the background flusher, or inline at
     /// process exit. The snapshot shares the object buffers (`Arc`), and the objects stay in the
     /// map throughout packing and visibility verification, so concurrent reads keep resolving and
     /// any error retains the complete snapshot.
     pub(crate) fn pack_to_disk(self: &Arc<Self>) -> anyhow::Result<crate::pack::PackWriteOutcome> {
+        self.pack_to_disk_with_reservation(None, true)
+    }
+
+    pub(crate) fn pack_to_disk_nonblocking(
+        self: &Arc<Self>,
+    ) -> anyhow::Result<crate::pack::PackWriteOutcome> {
+        self.pack_to_disk_with_reservation(None, false)
+    }
+
+    pub(crate) fn pack_to_disk_reserved(
+        self: &Arc<Self>,
+        reservation: crate::packflow::PackReservation,
+    ) -> anyhow::Result<crate::pack::PackWriteOutcome> {
+        self.pack_to_disk_with_reservation(Some(reservation), false)
+    }
+
+    pub(crate) fn reserve_pack(
+        self: &Arc<Self>,
+    ) -> anyhow::Result<crate::packflow::PackReservation> {
+        self.packs.reserve()
+    }
+
+    fn pack_to_disk_with_reservation(
+        self: &Arc<Self>,
+        reservation: Option<crate::packflow::PackReservation>,
+        wait_for_admission: bool,
+    ) -> anyhow::Result<crate::pack::PackWriteOutcome> {
+        if self.is_empty() {
+            return Ok(crate::pack::PackWriteOutcome::NoNewObjects);
+        }
         // One packer per store at a time: the flusher's own jobs are already serialised, but the
         // process-exit flush packs inline and would otherwise snapshot and evict concurrently.
+        // Compaction never acquires this lock or a client reservation.
         let _packing = self.pack_lock.lock();
 
         // Snapshot under the lock, then release it: `write_snapshot` filters against the on-disk
@@ -382,10 +542,29 @@ impl MemOdb {
                 .collect()
         };
 
-        let outcome = crate::pack::write_snapshot(&self.objects_dir, &snapshot)?;
+        // The snapshot stays readable while admission waits. Deduplication happens before
+        // reservation so a producer whose objects were drained by an earlier shared flush can
+        // finish as a no-op at the hard limit.
+        #[cfg(test)]
+        let fail_pack = self.fail_next_pack.swap(false, Ordering::AcqRel);
+        #[cfg(not(test))]
+        let fail_pack = false;
+        let (outcome, reservation) = crate::pack::write_snapshot(
+            &self.objects_dir,
+            &snapshot,
+            &self.packs,
+            reservation,
+            wait_for_admission,
+            fail_pack,
+        )?;
+        let _visibility = self.packs.visibility_lock();
         if let crate::pack::PackWriteOutcome::Installed(pack) = &outcome {
-            self.packs.register_flush(pack.clone())?;
+            reservation
+                .expect("installed pack must hold its reservation")
+                .installed(pack.clone())?;
             self.packs.notify_maintenance();
+        } else {
+            drop(reservation);
         }
         loop {
             let stores = self.disk_stores.lock().clone();
@@ -411,6 +590,7 @@ impl MemOdb {
             }
             drop(inner);
             drop(stores_guard);
+            self.packs.memory_changed();
             return Ok(outcome);
         }
     }
