@@ -23,18 +23,39 @@ pub struct Args {
     pub local: Option<String>,
     #[arg(name = "poll", long)]
     pub poll_user: Option<String>,
-    #[arg(long, help = "Run git gc during maintenance and at shutdown")]
+    #[arg(long, help = "Run hourly mirror git gc during maintenance")]
     pub gc: bool,
     #[arg(long)]
     pub require_auth: bool,
-    #[arg(long, help = "Disable background polling and periodic maintenance")]
+    #[arg(
+        long,
+        help = "Disable polling and periodic maintenance; without --gc, fail flushes at the hard limit"
+    )]
     pub no_background: bool,
     #[arg(
         long,
         default_value_t = 32,
-        help = "Compact an overlay whenever its logical pack count reaches this soft limit (minimum 2)"
+        help = "Compact an overlay whenever its logical pack count reaches this soft limit (positive and below hard)"
     )]
     pub packflow_soft_packs: usize,
+    #[arg(
+        long,
+        default_value_t = 128,
+        help = "Hold new client pack production at this physical pack pressure (must exceed the soft limit)"
+    )]
+    pub packflow_hard_packs: usize,
+    #[arg(
+        long,
+        default_value_t = 1024,
+        help = "Hold new cache-miss filtering work when retained MemOdb bytes reach this many MiB"
+    )]
+    pub packflow_memory_high_mib: usize,
+    #[arg(
+        long,
+        default_value_t = 60000,
+        help = "Maximum milliseconds a producer waits for packflow admission before failing explicitly"
+    )]
+    pub packflow_admission_timeout_ms: u64,
     #[arg(
         long,
         default_value_t = 1000,

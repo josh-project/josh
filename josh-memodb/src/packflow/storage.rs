@@ -1,6 +1,10 @@
 use std::collections::{BTreeMap, BTreeSet};
+#[cfg(test)]
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(test)]
+use std::path::PathBuf;
+#[cfg(test)]
 use std::sync::atomic::AtomicBool;
 
 use anyhow::{Context, anyhow, ensure};
@@ -209,6 +213,14 @@ pub(crate) fn sync_directory(path: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+pub(super) fn remove_midx(objects_dir: &Path) -> anyhow::Result<()> {
+    let pack_dir = objects_dir.join("pack");
+    remove_if_present(&pack_dir.join("multi-pack-index"))?;
+    sync_directory(&pack_dir).context("syncing pack directory after MIDX removal")?;
+    Ok(())
+}
+
+#[cfg(test)]
 pub(super) fn write_midx(objects_dir: &Path, index_paths: &[PathBuf]) -> anyhow::Result<()> {
     let pack_dir = objects_dir.join("pack");
     let mut file = tempfile::NamedTempFile::new_in(&pack_dir).context("creating temporary MIDX")?;
