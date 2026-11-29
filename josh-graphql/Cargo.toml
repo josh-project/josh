@@ -26,6 +26,10 @@ tracing.workspace = true
 josh-core.workspace = true
 josh-search.workspace = true
 
+[dev-dependencies]
+gix.workspace = true
+tempfile.workspace = true
+
 [dependencies.chrono]
 default-features = false
 features = ["alloc", "std"]
