@@ -11,7 +11,7 @@ edition = "2024"
 
 [dependencies]
 anyhow.workspace = true
-gix-features.workspace = true
+gix-features = { workspace = true, features = ["parallel"] }
 gix-hash.workspace = true
 gix-object.workspace = true
 gix-odb.workspace = true
