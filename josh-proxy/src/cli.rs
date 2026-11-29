@@ -29,6 +29,18 @@ pub struct Args {
     pub require_auth: bool,
     #[arg(long, help = "Disable background polling and periodic maintenance")]
     pub no_background: bool,
+    #[arg(
+        long,
+        default_value_t = 32,
+        help = "Compact an overlay whenever its logical pack count reaches this soft limit (minimum 2)"
+    )]
+    pub packflow_soft_packs: usize,
+    #[arg(
+        long,
+        default_value_t = 1000,
+        help = "Base delay in milliseconds for exponential compaction retries (minimum 1)"
+    )]
+    pub packflow_retry_base_ms: u64,
 
     #[arg(short, help = "DEPRECATED - no effect!")]
     _n: Option<String>,
