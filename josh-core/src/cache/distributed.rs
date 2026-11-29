@@ -64,9 +64,8 @@ impl DistributedCacheBackend {
             repo_path.as_ref(),
             gix::open::Options::isolated(),
         )?);
-        let objects_dir = repo.objects.path().to_owned();
-        let mem_odb = josh_memodb::MemOdb::new(None, objects_dir.clone());
-        let odb = josh_memodb::Odb::at(mem_odb.clone(), &objects_dir)?;
+        let mem_odb = josh_memodb::MemOdb::new(None, repo.objects.clone());
+        let odb = josh_memodb::Odb::new(mem_odb.clone(), repo.objects.clone());
         Ok(Self {
             repo,
             mem_odb,
