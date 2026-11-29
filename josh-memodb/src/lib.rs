@@ -14,7 +14,7 @@ mod packflow;
 pub mod registry;
 
 pub use hash::PassthroughHasher;
-pub use mem_odb::MemOdb;
+pub use mem_odb::{MemOdb, PackInstalledHook};
 pub use odb::{Bytes, Odb};
-pub use packflow::{CompactionOptions, CompactionOutcome, ReaderPin};
+pub use packflow::{CompactionOptions, CompactionOutcome, PackflowStats, ReaderPin};
 pub use registry::FlushGuard;

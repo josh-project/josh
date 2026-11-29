@@ -111,8 +111,8 @@ static GIX_REPOS: LazyLock<
     RwLock<HashMap<std::path::PathBuf, std::sync::Arc<gix::ThreadSafeRepository>>>,
 > = LazyLock::new(Default::default);
 
-/// Fixed pack-index capacity for every shared store. The proxy derives its overlay housekeeping
-/// threshold from this value so maintenance starts before the capacity is exhausted.
+/// Fixed pack-index capacity for request and maintenance stores, so stores opened before packs
+/// accumulate retain enough slots for the proxy's overlay workload.
 pub const GIX_PACK_SLOTS: u16 = 4096;
 
 fn shared_gix_repo(
@@ -421,10 +421,6 @@ impl Transaction {
             self.apply_pending_refs()?;
         }
         Ok(())
-    }
-
-    pub fn compact_mem_odb(&self) -> anyhow::Result<josh_memodb::CompactionOutcome> {
-        self.mem_odb.compact()
     }
 
     /// Flush this transaction's in-memory objects and publish its pending ref updates, then build
@@ -2135,6 +2131,12 @@ mod tests {
     fn flush_mem_odb_publishes_pending_refs_after_objects() {
         let (dir, context) = test_context();
         let transaction = context.open().unwrap();
+        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+        transaction
+            .mem_odb
+            .set_pack_installed_hook(Some(josh_memodb::PackInstalledHook::new(move || {
+                let _ = sender.try_send(());
+            })));
         let oid = transaction.odb().write(gix_object::Kind::Blob, b"boundary");
         transaction
             .update_ref("refs/josh/blob", Expected::Absent, oid, "test")
@@ -2142,6 +2144,7 @@ mod tests {
 
         transaction.flush_mem_odb().unwrap();
 
+        receiver.try_recv().unwrap();
         assert_eq!(disk_ref(dir.path(), "refs/josh/blob"), Some(oid));
         assert_eq!(
             disk_blob(dir.path(), oid).as_deref(),
