@@ -164,21 +164,27 @@ async fn run_proxy(args: josh_proxy::cli::Args) -> anyhow::Result<i32> {
 
     eprintln!("Now listening on {}", addr);
 
+    let packflow_config = josh_proxy::housekeeping::PackflowConfig {
+        soft_packs: args.packflow_soft_packs,
+        hard_packs: args.packflow_hard_packs,
+        memory_high_mib: args.packflow_memory_high_mib,
+        admission_timeout: std::time::Duration::from_millis(args.packflow_admission_timeout_ms),
+        retry_base: std::time::Duration::from_millis(args.packflow_retry_base_ms),
+        ..Default::default()
+    };
+
     if args.no_background {
+        josh_proxy::housekeeping::configure_without_maintenance(&local, packflow_config)?;
         eprintln!(
-            "Background maintenance and continuous packflow are disabled; sustained-write production use is unsupported"
+            "Background maintenance and continuous packflow are disabled; client flushes fail explicitly at the hard limit instead of waiting"
         );
         tokio::select!(
             r = server_future => eprintln!("http server exited: {:?}", r),
             _ = shutdown_signal(shutdown_tx) => eprintln!("shutdown requested"),
         );
     } else {
-        let config = josh_proxy::housekeeping::PackflowConfig {
-            soft_packs: args.packflow_soft_packs,
-            retry_base: std::time::Duration::from_millis(args.packflow_retry_base_ms),
-            ..Default::default()
-        };
-        let housekeeping = josh_proxy::housekeeping::Actor::new(local.clone(), args.gc, config)?;
+        let housekeeping =
+            josh_proxy::housekeeping::Actor::new(local.clone(), args.gc, packflow_config)?;
         tokio::select!(
             r = housekeeping.run() => eprintln!("run_housekeeping exited: {:?}", r),
             r = run_polling(proxy_service.clone()) => eprintln!("run_polling exited: {:?}", r),

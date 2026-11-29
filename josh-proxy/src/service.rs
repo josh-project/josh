@@ -159,6 +159,7 @@ pub struct JoshProxyService {
     pub cache_duration: u64,
     pub filter_prefix: josh_core::filter::Filter,
     pub cache: Arc<CacheStack>,
+    pub overlay: Arc<josh_memodb::MemOdb>,
     pub git_capabilities: GitCapabilities,
     pub fetch_timers: Arc<RwLock<FetchTimers>>,
     // Stores a map from upstream repo to the ref that
@@ -200,6 +201,12 @@ pub fn make_service(
         josh_core::filter::Filter::new()
     };
 
+    let options = gix::open::Options::isolated().object_store_slots(
+        gix::odb::store::init::Slots::Given(josh_core::cache::GIX_PACK_SLOTS),
+    );
+    let overlay = gix::ThreadSafeRepository::open_opts(repo_path.join("overlay"), options)?;
+    let overlay = josh_memodb::registry::shared(None, overlay.objects.clone());
+
     let git_capabilities = if let Some(caps) = git_capabilities {
         caps
     } else {
@@ -226,6 +233,7 @@ pub fn make_service(
         cache_duration,
         filter_prefix,
         cache,
+        overlay,
         git_capabilities,
         fetch_timers: Default::default(),
         head_symref_map: Default::default(),
@@ -274,6 +282,36 @@ impl JoshProxyService {
             ctx = ctx.with_ref_prefix(ref_prefix);
         }
         ctx.open()
+    }
+
+    async fn admit_overlay_object_production(&self) -> anyhow::Result<()> {
+        if !self.overlay.memory_pressure() {
+            return Ok(());
+        }
+        let started = std::time::Instant::now();
+        let stats = self.overlay.packflow_stats();
+        tracing::debug!(
+            retained_bytes = stats.retained_bytes,
+            retained_objects = stats.retained_objects,
+            memory_waiters = stats.memory_waiters + 1,
+            "waiting for overlay memory admission"
+        );
+        tokio::time::timeout(
+            self.overlay.packflow_admission_timeout(),
+            self.overlay.wait_for_memory(),
+        )
+        .await
+        .map_err(|_| {
+            anyhow!(
+                "timed out after {:?} waiting for overlay memory admission",
+                started.elapsed()
+            )
+        })??;
+        tracing::debug!(
+            wait_ms = started.elapsed().as_millis(),
+            "overlay memory admitted"
+        );
+        Ok(())
     }
 }
 
@@ -585,101 +623,123 @@ async fn filter_to_namespace(
     filter: josh_core::filter::Filter,
     head_ref: &HeadRef,
 ) -> anyhow::Result<NamespacedRefs> {
-    let permit = service.filter_permits.acquire().await;
-    let head_symref_map = service.head_symref_map.clone();
+    let service_for_admission = service.clone();
+    let refs = loop {
+        let permit = service.filter_permits.acquire().await;
+        let temp_ns = temp_ns.clone();
+        let repo_path = repo_path.clone();
+        let head_symref_map = service.head_symref_map.clone();
 
-    let repo = repo.to_string();
-    let tracing_span = tracing::span!(tracing::Level::INFO, "filter_to_namespace worker");
-    let head_ref = head_ref.clone();
-    let service = service.clone();
+        let repo = repo.to_string();
+        let tracing_span = tracing::span!(tracing::Level::INFO, "filter_to_namespace worker");
+        let head_ref = head_ref.clone();
+        let service = service.clone();
 
-    let refs = tokio::task::spawn_blocking(move || {
-        let _span_guard = tracing_span.enter();
-        let filter_spec = josh_core::filter::spec(filter);
-        josh_core::housekeeping::remember_filter(&repo, &filter_spec);
+        let result = tokio::task::spawn_blocking(move || {
+            let _span_guard = tracing_span.enter();
+            let filter_spec = josh_core::filter::spec(filter);
+            josh_core::housekeeping::remember_filter(&repo, &filter_spec);
 
-        let transaction = service.open_mirror(Some(&format!(
-            "refs/josh/upstream/{}/",
-            &josh_core::to_ns(&repo)
-        )))?;
+            let transaction = service.open_mirror(Some(&format!(
+                "refs/josh/upstream/{}/",
+                &josh_core::to_ns(&repo)
+            )))?;
 
-        let head_symref_target = match &head_ref {
-            HeadRef::ExplicitHead | HeadRef::Implicit => head_symref_map
-                .read()
-                .unwrap()
-                .get(&repo)
-                .cloned()
-                .unwrap_or_else(|| {
-                    tracing::error!(
-                        repo = %repo,
-                        "failed to resolve HEAD symref to concrete ref"
-                    );
+            let head_symref_target = match &head_ref {
+                HeadRef::ExplicitHead | HeadRef::Implicit => head_symref_map
+                    .read()
+                    .unwrap()
+                    .get(&repo)
+                    .cloned()
+                    .unwrap_or_else(|| {
+                        tracing::error!(
+                            repo = %repo,
+                            "failed to resolve HEAD symref to concrete ref"
+                        );
 
-                    "refs/heads/invalid-head-ref".to_string()
-                }),
-            HeadRef::ExplicitRef(refn) => refn.to_owned(),
-            HeadRef::ExplicitSha(oid, _) => {
-                format!("refs/heads/_{}", oid)
+                        "refs/heads/invalid-head-ref".to_string()
+                    }),
+                HeadRef::ExplicitRef(refn) => refn.to_owned(),
+                HeadRef::ExplicitSha(oid, _) => {
+                    format!("refs/heads/_{}", oid)
+                }
+            };
+
+            let refs_to_filter = match &head_ref {
+                HeadRef::ExplicitHead => {
+                    let object = resolve_upstream_ref(&transaction, &repo, "HEAD")?;
+                    vec![(head_symref_target.clone(), object)]
+                }
+                HeadRef::ExplicitRef(ref_value) => {
+                    let object = resolve_upstream_ref(&transaction, &repo, ref_value)?;
+                    vec![(ref_value.to_owned(), object)]
+                }
+                HeadRef::ExplicitSha(oid_str, oid_val) => {
+                    // When the user requests specific SHA, we create a synthetic ref in a form of
+                    // refs/heads/_abcd..., and point HEAD symref to it
+                    let synthetic_ref = format!("refs/heads/_{}", oid_str);
+                    vec![(synthetic_ref, *oid_val)]
+                }
+                HeadRef::Implicit => {
+                    // When user did not explicitly request a ref to filter,
+                    // start with a list of all existing refs
+                    josh_core::housekeeping::list_refs(&transaction, &repo)?
+                }
+            };
+
+            let t2 = service.open_overlay(None)?;
+            t2.add_disk_alternate(repo_path.join("mirror").join("objects").to_str().unwrap())?;
+
+            if !filter.is_nop() && service.overlay.memory_pressure() {
+                for (_, oid) in &refs_to_filter {
+                    if josh_core::cached_filter_commit(&t2, filter, *oid)?.is_none() {
+                        return Err(josh_graphql::graphql::MemoryAdmissionRequired.into());
+                    }
+                }
             }
-        };
 
-        let refs_to_filter = match &head_ref {
-            HeadRef::ExplicitHead => {
-                let object = resolve_upstream_ref(&transaction, &repo, "HEAD")?;
-                vec![(head_symref_target.clone(), object)]
-            }
-            HeadRef::ExplicitRef(ref_value) => {
-                let object = resolve_upstream_ref(&transaction, &repo, ref_value)?;
-                vec![(ref_value.to_owned(), object)]
-            }
-            HeadRef::ExplicitSha(oid_str, oid_val) => {
-                // When the user requests specific SHA, we create a synthetic ref in a form of
-                // refs/heads/_abcd..., and point HEAD symref to it
-                let synthetic_ref = format!("refs/heads/_{}", oid_str);
-                vec![(synthetic_ref, *oid_val)]
-            }
-            HeadRef::Implicit => {
-                // When user did not explicitly request a ref to filter,
-                // start with a list of all existing refs
-                josh_core::housekeeping::list_refs(&transaction, &repo)?
-            }
-        };
+            let (filtered_refs, _) = josh_core::filter_refs(&t2, filter, &refs_to_filter);
+            let populate_refs = filtered_refs
+                .iter()
+                .any(|(refn, oid)| refn == &head_symref_target && !oid.is_null());
 
-        let t2 = service.open_overlay(None)?;
-        t2.add_disk_alternate(repo_path.join("mirror").join("objects").to_str().unwrap())?;
+            let head_symref = ("HEAD".to_string(), head_symref_target);
 
-        let (filtered_refs, _) = josh_core::filter_refs(&t2, filter, &refs_to_filter);
-        let populate_refs = filtered_refs
-            .iter()
-            .any(|(refn, oid)| refn == &head_symref_target && !oid.is_null());
+            // Skip refs that ended up with zero oid. This happens for example when we request
+            // a namespace pointing to a workspace that only exists on some branches: the other
+            // branches will not be populated
+            //
+            // If there is no target of HEAD symref among the filtered refs, don't expose any
+            // refs in this namespace at all
+            let namespaced_refs = if populate_refs {
+                filtered_refs
+                    .into_iter()
+                    .filter(|(_, oid)| !oid.is_null())
+                    .collect()
+            } else {
+                Default::default()
+            };
 
-        let head_symref = ("HEAD".to_string(), head_symref_target);
-
-        // Skip refs that ended up with zero oid. This happens for example when we request
-        // a namespace pointing to a workspace that only exists on some branches: the other
-        // branches will not be populated
-        //
-        // If there is no target of HEAD symref among the filtered refs, don't expose any
-        // refs in this namespace at all
-        let namespaced_refs = if populate_refs {
-            filtered_refs
-                .into_iter()
-                .filter(|(_, oid)| !oid.is_null())
-                .collect()
-        } else {
-            Default::default()
-        };
-
-        Ok::<_, anyhow::Error>(NamespacedRefs {
-            ns: temp_ns,
-            transaction: t2,
-            refs: namespaced_refs,
-            head_symref,
+            Ok::<_, anyhow::Error>(NamespacedRefs {
+                ns: temp_ns,
+                transaction: t2,
+                refs: namespaced_refs,
+                head_symref,
+            })
         })
-    })
-    .await??;
-
-    std::mem::drop(permit);
+        .await;
+        drop(permit);
+        match result {
+            Ok(Ok(refs)) => break refs,
+            Ok(Err(error)) if error.is::<josh_graphql::graphql::MemoryAdmissionRequired>() => {
+                service_for_admission
+                    .admit_overlay_object_production()
+                    .await?;
+            }
+            Ok(Err(error)) => return Err(error),
+            Err(error) => return Err(error.into()),
+        }
+    };
 
     Ok(refs)
 }
@@ -1288,39 +1348,59 @@ async fn serve_render_template(
     filter: josh_core::filter::Filter,
     head_ref: &str,
 ) -> anyhow::Result<axum::response::Response> {
-    let tracing_span = tracing::span!(tracing::Level::TRACE, "serve_render_template");
-    let head_ref = head_ref.to_string();
-    let res = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
-        let _span_guard = tracing_span.enter();
+    let service_for_admission = serv.clone();
+    let res = loop {
+        let tracing_span = tracing::span!(tracing::Level::TRACE, "serve_render_template");
+        let head_ref = head_ref.to_string();
+        let serv = serv.clone();
+        let q = q.clone();
+        let upstream_repo = upstream_repo.clone();
+        let result = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+            let _span_guard = tracing_span.enter();
 
-        let transaction_mirror = serv.open_mirror(Some(&format!(
-            "refs/josh/upstream/{}/",
-            &josh_core::to_ns(&upstream_repo)
-        )))?;
+            let transaction_mirror = serv.open_mirror(Some(&format!(
+                "refs/josh/upstream/{}/",
+                &josh_core::to_ns(&upstream_repo)
+            )))?;
 
-        let transaction = serv.open_overlay(None)?;
+            let transaction = serv.open_overlay(None)?;
 
-        transaction.add_disk_alternate(
-            serv.repo_path
-                .join("mirror")
-                .join("objects")
-                .to_str()
-                .unwrap(),
-        )?;
+            transaction.add_disk_alternate(
+                serv.repo_path
+                    .join("mirror")
+                    .join("objects")
+                    .to_str()
+                    .unwrap(),
+            )?;
 
-        let commit_id = if let Ok(oid) = gix_hash::ObjectId::from_str(&head_ref) {
-            oid
-        } else {
-            transaction_mirror
-                .resolve_ref(&transaction_mirror.refname(&head_ref))?
-                .ok_or_else(|| anyhow!("ref not found: {}", head_ref))?
-        };
-        let commit_id = josh_core::filter_commit(&transaction, filter, commit_id)?;
+            let commit_id = if let Ok(oid) = gix_hash::ObjectId::from_str(&head_ref) {
+                oid
+            } else {
+                transaction_mirror
+                    .resolve_ref(&transaction_mirror.refname(&head_ref))?
+                    .ok_or_else(|| anyhow!("ref not found: {}", head_ref))?
+            };
+            if !filter.is_nop()
+                && serv.overlay.memory_pressure()
+                && josh_core::cached_filter_commit(&transaction, filter, commit_id)?.is_none()
+            {
+                return Err(josh_graphql::graphql::MemoryAdmissionRequired.into());
+            }
+            let commit_id = josh_core::filter_commit(&transaction, filter, commit_id)?;
 
-        josh_templates::render(&transaction, serv.cache.clone(), "", commit_id, &q, true)
-    })
-    .in_current_span()
-    .await?;
+            josh_templates::render(&transaction, serv.cache.clone(), "", commit_id, &q, true)
+        })
+        .in_current_span()
+        .await?;
+        match result {
+            Err(error) if error.is::<josh_graphql::graphql::MemoryAdmissionRequired>() => {
+                service_for_admission
+                    .admit_overlay_object_production()
+                    .await?;
+            }
+            result => break result,
+        }
+    };
 
     Ok(match res {
         Ok(Some((res, params))) => Response::builder()
@@ -1423,41 +1503,46 @@ async fn handle_graphql(
 
     let remote_auth = RemoteAuth::Http { auth };
     let res = {
-        // First attempt to serve GraphQL query. If we can serve it
-        // that means all requested revisions were specified by SHA and we could find
-        // all of them locally, so no need to fetch.
-        let res = parsed.execute(&root_node, &context).await;
+        let mut res = parsed.execute(&root_node, &context).await;
+        loop {
+            if context.object_production.take_admission_request() {
+                serv.admit_overlay_object_production().await?;
+                context.to_push.lock().unwrap().clear();
+                context.meta_add.lock().unwrap().clear();
+                res = parsed.execute(&root_node, &context).await;
+                continue;
+            }
 
-        // Some queries will need a fetch
-        if let Some(head_refs) = context.fetch_state.complete() {
-            match crate::upstream::fetch_upstream(
-                serv.clone(),
-                upstream_repo,
-                &remote_auth,
-                remote_url.to_owned(),
-                &head_refs,
-                None,
-                false,
-            )
-            .in_current_span()
-            .await
-            {
-                Ok(_) => {}
-                Err(FetchError::AuthRequired) => {
-                    return Ok(Response::builder()
-                        .header(header::WWW_AUTHENTICATE, "Basic realm=User Visible Realm")
-                        .status(StatusCode::UNAUTHORIZED)
-                        .body(Body::default())
-                        .expect("Failed to build response"));
-                }
-                Err(FetchError::Other(e)) => {
-                    return Err(e.into());
-                }
-            };
+            if let Some(head_refs) = context.fetch_state.complete() {
+                match crate::upstream::fetch_upstream(
+                    serv.clone(),
+                    upstream_repo,
+                    &remote_auth,
+                    remote_url.to_owned(),
+                    &head_refs,
+                    None,
+                    false,
+                )
+                .in_current_span()
+                .await
+                {
+                    Ok(_) => {}
+                    Err(FetchError::AuthRequired) => {
+                        return Ok(Response::builder()
+                            .header(header::WWW_AUTHENTICATE, "Basic realm=User Visible Realm")
+                            .status(StatusCode::UNAUTHORIZED)
+                            .body(Body::default())
+                            .expect("Failed to build response"));
+                    }
+                    Err(FetchError::Other(e)) => {
+                        return Err(e.into());
+                    }
+                };
 
-            parsed.execute(&root_node, &context).await
-        } else {
-            res
+                res = parsed.execute(&root_node, &context).await;
+                continue;
+            }
+            break res;
         }
     };
 
@@ -1468,6 +1553,12 @@ async fn handle_graphql(
     };
 
     let response = (code, ErasedJson::pretty(&res)).into_response();
+
+    let has_mutation =
+        !context.to_push.lock().unwrap().is_empty() || !context.meta_add.lock().unwrap().is_empty();
+    if has_mutation {
+        serv.admit_overlay_object_production().await?;
+    }
 
     tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
         let temp_ns = Arc::new(crate::TmpGitNamespace::new(
@@ -1534,7 +1625,7 @@ async fn handle_graphiql(
 
 #[tracing::instrument]
 async fn handle_repo_update(
-    State(_serv): State<Arc<JoshProxyService>>,
+    State(serv): State<Arc<JoshProxyService>>,
     req: Request<Body>,
 ) -> impl IntoResponse {
     let body = match axum::body::to_bytes(req.into_body(), usize::MAX).await {
@@ -1547,6 +1638,16 @@ async fn handle_repo_update(
                 .into_response();
         }
     };
+
+    if serv.overlay.memory_pressure()
+        && let Err(error) = serv.admit_overlay_object_production().await
+    {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            format!("Overlay memory admission failed: {error:#}"),
+        )
+            .into_response();
+    }
 
     let s = tracing::span!(tracing::Level::TRACE, "repo update worker");
 
