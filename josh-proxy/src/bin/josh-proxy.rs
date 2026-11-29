@@ -134,8 +134,6 @@ async fn run_proxy(args: josh_proxy::cli::Args) -> anyhow::Result<i32> {
 
     let (io_thread_tx, io_thread_rx) = tokio::sync::mpsc::unbounded_channel();
     let io_thread = tokio::task::spawn_blocking(move || io_thread(io_thread_rx));
-    let (housekeeping, housekeeping_request) =
-        josh_proxy::housekeeping::Actor::new(local.clone(), args.gc);
 
     josh_proxy::service::create_repo(&local, None)?;
     // The proxy serves many concurrent transactions and should keep the cache hot rather than
@@ -149,9 +147,6 @@ async fn run_proxy(args: josh_proxy::cli::Args) -> anyhow::Result<i32> {
         .require_auth(args.require_auth)
         .cache_duration(args.cache_duration)
         .io_thread_tx(io_thread_tx)
-        .maybe_housekeeping_request(
-            (args.gc && !args.no_background).then_some(housekeeping_request),
-        )
         .maybe_filter_prefix(args.filter_prefix)
         .maybe_poll_user(args.poll_user)
         .http_retry(args.http_retry)
@@ -170,11 +165,20 @@ async fn run_proxy(args: josh_proxy::cli::Args) -> anyhow::Result<i32> {
     eprintln!("Now listening on {}", addr);
 
     if args.no_background {
+        eprintln!(
+            "Background maintenance and continuous packflow are disabled; sustained-write production use is unsupported"
+        );
         tokio::select!(
             r = server_future => eprintln!("http server exited: {:?}", r),
             _ = shutdown_signal(shutdown_tx) => eprintln!("shutdown requested"),
         );
     } else {
+        let config = josh_proxy::housekeeping::PackflowConfig {
+            soft_packs: args.packflow_soft_packs,
+            retry_base: std::time::Duration::from_millis(args.packflow_retry_base_ms),
+            ..Default::default()
+        };
+        let housekeeping = josh_proxy::housekeeping::Actor::new(local.clone(), args.gc, config)?;
         tokio::select!(
             r = housekeeping.run() => eprintln!("run_housekeeping exited: {:?}", r),
             r = run_polling(proxy_service.clone()) => eprintln!("run_polling exited: {:?}", r),
