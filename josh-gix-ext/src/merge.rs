@@ -61,7 +61,7 @@ fn platforms() -> Platforms {
 
 fn options(favor: Option<Favor>) -> gix_merge::tree::Options {
     use gix_merge::blob::builtin_driver::{binary, text};
-    let (conflict, binary_conflict) = match favor {
+    let (conflict, binary_conflict, tree_conflicts) = match favor {
         None => (
             text::Conflict::Keep {
                 style: Default::default(),
@@ -70,15 +70,16 @@ fn options(favor: Option<Favor>) -> gix_merge::tree::Options {
                     .expect("non-zero"),
             },
             None,
+            None,
         ),
         Some(Favor::Ours) => (
             text::Conflict::ResolveWithOurs,
             Some(binary::ResolveWith::Ours),
+            Some(gix_merge::tree::ResolveWith::Ours),
         ),
-        Some(Favor::Theirs) => (
-            text::Conflict::ResolveWithTheirs,
-            Some(binary::ResolveWith::Theirs),
-        ),
+        Some(Favor::Theirs) => {
+            unreachable!("theirs must be normalized by swapping the merge inputs")
+        }
     };
     gix_merge::tree::Options {
         rewrites: Some(Default::default()),
@@ -94,14 +95,12 @@ fn options(favor: Option<Favor>) -> gix_merge::tree::Options {
         fail_on_conflict: None,
         marker_size_multiplier: 0,
         symlink_conflicts: None,
-        tree_conflicts: None,
+        tree_conflicts,
     }
 }
 
-/// Turn a merge result into the tree it produced, erroring on anything git would call a
-/// conflict. A side preference resolves conflicting content, so what remains unresolved are
-/// the conflicts no side preference can decide (a path deleted on one side and modified on
-/// the other, say).
+/// Turn a merge result into the tree it produced, erroring on conflicts left unresolved by the
+/// configured content and tree preferences.
 fn write_result(
     objects: &impl gix_object::Write,
     mut outcome: gix_merge::tree::Outcome<'_>,
@@ -153,14 +152,21 @@ pub fn merge_trees(
 }
 
 /// Merge two commits, finding their merge base the way git does -- several equally good bases
-/// are merged into a virtual one first. A `favor` decides conflicting hunks, leaving only the
-/// conflicts no side preference can resolve.
+/// are merged into a virtual one first. A `favor` decides content and tree-level conflicts,
+/// including modify/delete conflicts.
 pub fn merge_commits(
     objects: &(impl gix_object::FindObjectOrHeader + gix_object::Write),
     ours: gix_hash::ObjectId,
     theirs: gix_hash::ObjectId,
     favor: Option<Favor>,
 ) -> anyhow::Result<gix_hash::ObjectId> {
+    let labels = (ours, theirs);
+    // gix only exposes `ResolveWith::Ours` for tree conflicts. Swap the inputs to obtain the
+    // corresponding "theirs" result; commit merging is otherwise symmetric.
+    let (ours, theirs, favor) = match favor {
+        Some(Favor::Theirs) => (theirs, ours, Some(Favor::Ours)),
+        favor => (ours, theirs, favor),
+    };
     let mut platforms = platforms();
     let mut graph = gix_revwalk::Graph::new(objects, None);
     let outcome = gix_merge::commit(
@@ -178,7 +184,7 @@ pub fn merge_commits(
             tree_merge: options(favor),
         },
     )?;
-    write_result(objects, outcome.tree_merge, (ours, theirs))
+    write_result(objects, outcome.tree_merge, labels)
 }
 
 #[cfg(test)]
@@ -240,6 +246,12 @@ mod tests {
                 .unwrap_or_else(|| panic!("{name} not in tree"));
             crate::blob_text(&self.repo.objects, entry.oid)
         }
+
+        fn contains(&self, tree: gix_hash::ObjectId, name: &str) -> bool {
+            crate::path_entry(&self.repo.objects, tree, std::path::Path::new(name))
+                .unwrap()
+                .is_some()
+        }
     }
 
     #[test]
@@ -270,15 +282,16 @@ mod tests {
     }
 
     #[test]
-    fn a_favor_cannot_decide_delete_against_modify() {
+    fn a_favor_decides_delete_against_modify() {
         let t = TestRepo::new();
         let base = t.commit(t.tree(&[("a", "1\n"), ("b", "1\n")]), &[]);
         let ours = t.commit(t.tree(&[("b", "1\n")]), &[base]);
         let theirs = t.commit(t.tree(&[("a", "modified\n"), ("b", "1\n")]), &[base]);
 
-        let err = merge_commits(&t.repo.objects, ours, theirs, Some(Favor::Ours))
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("conflicts in a"), "{err}");
+        let merged = merge_commits(&t.repo.objects, ours, theirs, Some(Favor::Ours)).unwrap();
+        assert!(!t.contains(merged, "a"));
+
+        let merged = merge_commits(&t.repo.objects, ours, theirs, Some(Favor::Theirs)).unwrap();
+        assert_eq!(t.file(merged, "a"), "modified\n");
     }
 }
