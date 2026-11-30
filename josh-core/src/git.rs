@@ -1,4 +1,5 @@
 use anyhow::{Context, anyhow};
+use josh_gix_ext::peel_to_commit;
 use std::io::IsTerminal;
 use std::path::PathBuf;
 use std::str::FromStr;
@@ -486,11 +487,11 @@ fn parse_numstat(field: Option<&[u8]>) -> anyhow::Result<usize> {
 pub fn resolve_fetch_head(
     transaction: &crate::cache::Transaction,
 ) -> anyhow::Result<gix_hash::ObjectId> {
-    parse_oid(&git_stdout(
-        transaction,
-        &["rev-parse", "--verify", "FETCH_HEAD^{commit}"],
-        &[],
-    )?)
+    let fetch_head_oid = transaction
+        .resolve_ref("FETCH_HEAD")?
+        .context("FETCH_HEAD is missing or dangling")?;
+
+    peel_to_commit(transaction.odb(), fetch_head_oid)
 }
 
 /// Read a commit's parent OIDs directly from the raw object bytes, parsing only the parent
@@ -623,6 +624,24 @@ mod tests {
             message,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn resolve_fetch_head_returns_fetched_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = gix::init(dir.path()).unwrap();
+        let commit_id = commit(&repo, empty_tree(&repo), &[], "test");
+        std::fs::write(
+            repo.path().join("FETCH_HEAD"),
+            format!("{commit_id}\t\tbranch 'master' of https://example.com/repo\n"),
+        )
+        .unwrap();
+        let cache = std::sync::Arc::new(crate::cache::CacheStack::new());
+        let transaction = crate::cache::TransactionContext::new(repo.path(), cache)
+            .open()
+            .unwrap();
+
+        assert_eq!(super::resolve_fetch_head(&transaction).unwrap(), commit_id);
     }
 
     #[test]
