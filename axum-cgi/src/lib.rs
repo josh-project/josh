@@ -7,6 +7,7 @@ use tokio_util::io::ReaderStream;
 use std::io;
 use std::process::Stdio;
 use std::str::FromStr;
+use tokio::process::Child;
 
 pub type BodyStream = ReaderStream<BufReader<tokio::process::ChildStdout>>;
 
@@ -27,21 +28,61 @@ async fn copy_request_body_to_stdin(
     Ok(())
 }
 
+// Type erased, only relying on drop handler
+pub type CgiGuard = Box<dyn Send>;
+
+/// Small helper for child process to avoid manually tracking
+/// whether the child has been reaped or not.
+struct ReapedOnce {
+    child: Child,
+    reaped: bool,
+}
+
+impl ReapedOnce {
+    fn new(child: Child) -> Self {
+        Self {
+            child,
+            reaped: false,
+        }
+    }
+
+    async fn wait(&mut self) -> io::Result<std::process::ExitStatus> {
+        let status = self.child.wait().await?;
+        self.reaped = true;
+        Ok(status)
+    }
+
+    async fn kill(&mut self) -> io::Result<()> {
+        if self.reaped {
+            return Ok(());
+        }
+
+        self.child.kill().await?;
+        self.reaped = true;
+        Ok(())
+    }
+}
+
+impl AsMut<Child> for ReapedOnce {
+    fn as_mut(&mut self) -> &mut Child {
+        &mut self.child
+    }
+}
+
 async fn monitor_process_completion(
-    mut child: tokio::process::Child,
+    child: &mut ReapedOnce,
     mut stderr: tokio::process::ChildStderr,
 ) -> io::Result<()> {
     let mut err_output = Vec::new();
     stderr.read_to_end(&mut err_output).await?;
-
     let status = child.wait().await?;
 
     if !status.success() {
         let stderr_str = String::from_utf8_lossy(&err_output);
         tracing::error!(
-            "CGI process exited with non-zero status: {:?}, stderr: {}",
-            status,
-            stderr_str
+            status = ?status,
+            stderr = %stderr_str,
+            "CGI process exited with non-zero status",
         );
     }
 
@@ -51,47 +92,78 @@ async fn monitor_process_completion(
 pub async fn do_cgi(
     req: Request<Body>,
     cmd: tokio::process::Command,
+    guard: Option<CgiGuard>,
 ) -> io::Result<(http::response::Builder, BodyStream)> {
     let mut cmd = cmd;
-
     setup_cmd(&mut cmd, &req);
-    let mut child = cmd.spawn()?;
 
-    let stdin = match child.stdin.take() {
-        Some(i) => i,
-        None => {
-            return Err(io::Error::other("unable to open stdin"));
+    let mut child = ReapedOnce::new(cmd.spawn()?);
+    let (response_tx, response_rx) = tokio::sync::oneshot::channel();
+
+    tokio::spawn(async move {
+        let _guard = guard;
+        handle_response(req, &mut child, response_tx).await;
+        let _ = child.kill().await;
+    });
+
+    response_rx
+        .await
+        .map_err(|_| io::Error::other("CGI task ended before producing a response"))?
+}
+
+/// Runs for the whole CGI process lifetime
+async fn handle_response(
+    req: Request<Body>,
+    child: &mut ReapedOnce,
+    response_tx: tokio::sync::oneshot::Sender<io::Result<(http::response::Builder, BodyStream)>>,
+) {
+    let (stderr, response, stream) = match start_response(req, child).await {
+        Ok(started) => started,
+        Err(error) => {
+            let _ = response_tx.send(Err(error));
+            return;
         }
     };
 
-    let stdout = match child.stdout.take() {
-        Some(o) => o,
-        None => {
-            return Err(io::Error::other("unable to open stdout"));
-        }
-    };
+    if response_tx.send(Ok((response, stream))).is_err() {
+        return;
+    }
 
-    let stderr = match child.stderr.take() {
-        Some(e) => e,
-        None => {
-            return Err(io::Error::other("unable to open stderr"));
-        }
-    };
+    if let Err(e) = monitor_process_completion(child, stderr).await {
+        tracing::error!("Failed to monitor CGI process: {}", e);
+    }
+}
+
+/// Runs only while the CGI process is sending out headers
+async fn start_response(
+    req: Request<Body>,
+    child: &mut ReapedOnce,
+) -> io::Result<(
+    tokio::process::ChildStderr,
+    http::response::Builder,
+    BodyStream,
+)> {
+    let stdin = child
+        .as_mut()
+        .stdin
+        .take()
+        .ok_or_else(|| io::Error::other("unable to open stdin"))?;
+    let stdout = child
+        .as_mut()
+        .stdout
+        .take()
+        .ok_or_else(|| io::Error::other("unable to open stdout"))?;
+    let stderr = child
+        .as_mut()
+        .stderr
+        .take()
+        .ok_or_else(|| io::Error::other("unable to open stderr"))?;
 
     tokio::spawn(async move {
         match copy_request_body_to_stdin(req, stdin).await {
             Ok(()) => {}
             Err(e) => {
                 tracing::error!("Failed to copy request body to CGI stdin: {}", e);
-            }
-        }
-    });
-
-    tokio::spawn(async move {
-        match monitor_process_completion(child, stderr).await {
-            Ok(()) => {}
-            Err(e) => {
-                tracing::error!("Failed to monitor CGI process: {}", e);
             }
         }
     });
@@ -126,7 +198,7 @@ pub async fn do_cgi(
         line.clear();
     }
 
-    Ok((response, ReaderStream::new(stdout)))
+    Ok((stderr, response, ReaderStream::new(stdout)))
 }
 
 fn setup_cmd(cmd: &mut tokio::process::Command, req: &Request<Body>) {
@@ -173,6 +245,31 @@ mod tests {
     use http_body_util::BodyExt;
 
     #[tokio::test]
+    async fn guard_lives_until_child_exit_after_stream_drop() {
+        struct DropFlag(std::sync::Arc<std::sync::atomic::AtomicBool>);
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.store(true, std::sync::atomic::Ordering::Release);
+            }
+        }
+
+        let dropped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let req = http::Request::builder()
+            .method("GET")
+            .body(Body::empty())
+            .unwrap();
+        let mut cmd = tokio::process::Command::new("sh");
+        cmd.args(["-c", "printf 'Content-Type: text/plain\\n\\n'; sleep 0.2"]);
+        let (_, stream) = do_cgi(req, cmd, Some(Box::new(DropFlag(dropped.clone()))))
+            .await
+            .unwrap();
+        drop(stream);
+        assert!(!dropped.load(std::sync::atomic::Ordering::Acquire));
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        assert!(dropped.load(std::sync::atomic::Ordering::Acquire));
+    }
+
+    #[tokio::test]
     async fn run_cmd() {
         let body_content = "a body";
 
@@ -192,7 +289,7 @@ mod tests {
         let mut cmd = tokio::process::Command::new("cat");
         cmd.arg("-");
 
-        let (response_builder, stream) = do_cgi(req, cmd).await.unwrap();
+        let (response_builder, stream) = do_cgi(req, cmd, None).await.unwrap();
         let resp = response_builder.body(Body::from_stream(stream)).unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
 
