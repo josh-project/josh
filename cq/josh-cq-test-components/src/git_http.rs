@@ -41,7 +41,7 @@ pub async fn serve(repo_path: &Path, req: axum::extract::Request) -> Response {
     let req_path = req.uri().path().trim_start_matches('/').to_string();
     let cmd = prepare_command(repo_path, &req_path);
 
-    match axum_cgi::do_cgi(req, cmd).await {
+    match axum_cgi::do_cgi(req, cmd, None).await {
         Ok((response_builder, stream)) => response_builder
             .body(axum::body::Body::from_stream(stream))
             .unwrap_or_else(|_| {

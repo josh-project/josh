@@ -1271,7 +1271,7 @@ async fn call_service(
         cmd.env("JOSH_REPO_UPDATE", serde_json::to_string(&repo_update)?);
         cmd.env("PATH_INFO", parsed_url.pathinfo.clone());
 
-        let (response_builder, stream) = axum_cgi::do_cgi(req, cmd).await?;
+        let (response_builder, stream) = axum_cgi::do_cgi(req, cmd, None).await?;
         Ok::<_, anyhow::Error>((response_builder, stream))
     }
     .instrument(tracing::span!(

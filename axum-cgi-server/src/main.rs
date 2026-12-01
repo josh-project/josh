@@ -196,7 +196,7 @@ async fn handler(
     cmd.current_dir(&workdir);
     cmd.env("PATH_INFO", &path);
 
-    match axum_cgi::do_cgi(req, cmd).await {
+    match axum_cgi::do_cgi(req, cmd, None).await {
         Ok((response_builder, stream)) => response_builder
             .body(axum::body::Body::from_stream(stream))
             .unwrap_or_else(|_| {

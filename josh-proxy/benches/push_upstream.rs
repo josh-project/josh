@@ -44,7 +44,7 @@ async fn git_handler(upstream_dir: std::path::PathBuf, req: Request) -> Response
     cmd.env("GIT_HTTP_EXPORT_ALL", "1");
     cmd.env("PATH_INFO", git_path);
 
-    let (response, stream) = match axum_cgi::do_cgi(req, cmd).await {
+    let (response, stream) = match axum_cgi::do_cgi(req, cmd, None).await {
         Ok((r, s)) => (r, s),
         Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     };
