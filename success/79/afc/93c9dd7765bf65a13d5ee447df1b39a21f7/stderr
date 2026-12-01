@@ -26,9 +26,9 @@
 + export GIT_COMMITTER_DATE
 + export 'EMPTY_TREE=4b825dc642cb6eb9a060e54bf8d69288fbee4904'
 + mktemp
-+ CONFIG_FILE=/tmp/tmp.kSkit5epMo
++ CONFIG_FILE=/tmp/tmp.exhvXQTzKf
 + trap 'rm ${CONFIG_FILE}' EXIT
-+ export 'GIT_CONFIG_GLOBAL=/tmp/tmp.kSkit5epMo'
++ export 'GIT_CONFIG_GLOBAL=/tmp/tmp.exhvXQTzKf'
 + git config --global init.defaultBranch master
 + export 'RUST_BACKTRACE=1'
 + find tests -name '*.t'
@@ -290,4 +290,4 @@ tests/filter/workspace_unique.t' ]
 + scrut test --cram-compat tests/filter/workspace_trailing_slash.t
 + scrut test --cram-compat tests/filter/workspace_unique.t
 + exit 0
-+ rm /tmp/tmp.kSkit5epMo
++ rm /tmp/tmp.exhvXQTzKf
