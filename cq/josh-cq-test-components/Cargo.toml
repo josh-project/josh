@@ -1,6 +1,6 @@
 [package]
 name = "josh-cq-test-components"
-version = "26.8.28"
+version = "26.12.4"
 edition = "2024"
 license-file = "../../LICENSE"
 

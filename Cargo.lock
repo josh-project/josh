@@ -324,7 +324,7 @@ dependencies = [
 
 [[package]]
 name = "axum-cgi"
-version = "26.8.28"
+version = "26.12.4"
 dependencies = [
  "axum",
  "bytes",
@@ -338,7 +338,7 @@ dependencies = [
 
 [[package]]
 name = "axum-cgi-server"
-version = "26.8.28"
+version = "26.12.4"
 dependencies = [
  "anyhow",
  "axum",
@@ -3415,7 +3415,7 @@ dependencies = [
 
 [[package]]
 name = "josh-changes"
-version = "26.8.28"
+version = "26.12.4"
 dependencies = [
  "anyhow",
  "chrono",
@@ -3434,7 +3434,7 @@ dependencies = [
 
 [[package]]
 name = "josh-cli"
-version = "26.8.28"
+version = "26.12.4"
 dependencies = [
  "anyhow",
  "arboard",
@@ -3479,7 +3479,7 @@ dependencies = [
 
 [[package]]
 name = "josh-command-middleware"
-version = "26.8.28"
+version = "26.12.4"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3489,7 +3489,7 @@ dependencies = [
 
 [[package]]
 name = "josh-compose"
-version = "26.8.28"
+version = "26.12.4"
 dependencies = [
  "anyhow",
  "defer",
@@ -3510,7 +3510,7 @@ dependencies = [
 
 [[package]]
 name = "josh-compose-backend"
-version = "26.8.28"
+version = "26.12.4"
 dependencies = [
  "anyhow",
  "josh-compose-graph",
@@ -3519,7 +3519,7 @@ dependencies = [
 
 [[package]]
 name = "josh-compose-docker"
-version = "26.8.28"
+version = "26.12.4"
 dependencies = [
  "anyhow",
  "backon",
@@ -3535,7 +3535,7 @@ dependencies = [
 
 [[package]]
 name = "josh-compose-graph"
-version = "26.8.28"
+version = "26.12.4"
 dependencies = [
  "anyhow",
  "gix",
@@ -3546,7 +3546,7 @@ dependencies = [
 
 [[package]]
 name = "josh-compose-podman"
-version = "26.8.28"
+version = "26.12.4"
 dependencies = [
  "anyhow",
  "backon",
@@ -3562,7 +3562,7 @@ dependencies = [
 
 [[package]]
 name = "josh-core"
-version = "26.8.28"
+version = "26.12.4"
 dependencies = [
  "anyhow",
  "backtrace",
@@ -3604,7 +3604,7 @@ dependencies = [
 
 [[package]]
 name = "josh-cq"
-version = "26.8.28"
+version = "26.12.4"
 dependencies = [
  "anyhow",
  "axum",
@@ -3619,7 +3619,7 @@ dependencies = [
 
 [[package]]
 name = "josh-cq-test-components"
-version = "26.8.28"
+version = "26.12.4"
 dependencies = [
  "anyhow",
  "axum",
@@ -3635,7 +3635,7 @@ dependencies = [
 
 [[package]]
 name = "josh-filter"
-version = "26.8.28"
+version = "26.12.4"
 dependencies = [
  "anyhow",
  "gix-hash",
@@ -3654,7 +3654,7 @@ dependencies = [
 
 [[package]]
 name = "josh-gerrit-changes"
-version = "26.8.28"
+version = "26.12.4"
 dependencies = [
  "anyhow",
  "gix-hash",
@@ -3664,7 +3664,7 @@ dependencies = [
 
 [[package]]
 name = "josh-git-serde"
-version = "26.8.28"
+version = "26.12.4"
 dependencies = [
  "anyhow",
  "gix-hash",
@@ -3677,7 +3677,7 @@ dependencies = [
 
 [[package]]
 name = "josh-github-auth"
-version = "26.8.28"
+version = "26.12.4"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3701,7 +3701,7 @@ dependencies = [
 
 [[package]]
 name = "josh-github-changes"
-version = "26.8.28"
+version = "26.12.4"
 dependencies = [
  "anyhow",
  "gix",
@@ -3724,7 +3724,7 @@ dependencies = [
 
 [[package]]
 name = "josh-github-codegen-graphql"
-version = "26.8.28"
+version = "26.12.4"
 dependencies = [
  "anyhow",
  "chrono",
@@ -3740,7 +3740,7 @@ dependencies = [
 
 [[package]]
 name = "josh-github-graphql"
-version = "26.8.28"
+version = "26.12.4"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3760,7 +3760,7 @@ dependencies = [
 
 [[package]]
 name = "josh-github-keyring"
-version = "26.8.28"
+version = "26.12.4"
 dependencies = [
  "anyhow",
  "apple-native-keyring-store",
@@ -3774,7 +3774,7 @@ dependencies = [
 
 [[package]]
 name = "josh-github-webhooks"
-version = "26.8.28"
+version = "26.12.4"
 dependencies = [
  "anyhow",
  "axum",
@@ -3793,7 +3793,7 @@ dependencies = [
 
 [[package]]
 name = "josh-gix-ext"
-version = "26.8.28"
+version = "26.12.4"
 dependencies = [
  "anyhow",
  "gix",
@@ -3813,7 +3813,7 @@ dependencies = [
 
 [[package]]
 name = "josh-graphql"
-version = "26.8.28"
+version = "26.12.4"
 dependencies = [
  "anyhow",
  "chrono",
@@ -3834,7 +3834,7 @@ dependencies = [
 
 [[package]]
 name = "josh-memodb"
-version = "26.8.28"
+version = "26.12.4"
 dependencies = [
  "anyhow",
  "gix",
@@ -3851,7 +3851,7 @@ dependencies = [
 
 [[package]]
 name = "josh-proxy"
-version = "26.8.28"
+version = "26.12.4"
 dependencies = [
  "anyhow",
  "axum",
@@ -3908,7 +3908,7 @@ dependencies = [
 
 [[package]]
 name = "josh-rpc"
-version = "26.8.28"
+version = "26.12.4"
 dependencies = [
  "libc",
  "serde",
@@ -3917,7 +3917,7 @@ dependencies = [
 
 [[package]]
 name = "josh-search"
-version = "26.8.28"
+version = "26.12.4"
 dependencies = [
  "anyhow",
  "criterion2",
@@ -3937,7 +3937,7 @@ dependencies = [
 
 [[package]]
 name = "josh-ssh-shell"
-version = "26.8.28"
+version = "26.12.4"
 dependencies = [
  "clap",
  "josh-rpc",
@@ -3955,7 +3955,7 @@ dependencies = [
 
 [[package]]
 name = "josh-starlark"
-version = "26.8.28"
+version = "26.12.4"
 dependencies = [
  "allocative",
  "anyhow",
@@ -3969,7 +3969,7 @@ dependencies = [
 
 [[package]]
 name = "josh-templates"
-version = "26.8.28"
+version = "26.12.4"
 dependencies = [
  "anyhow",
  "form_urlencoded",
@@ -3983,7 +3983,7 @@ dependencies = [
 
 [[package]]
 name = "josh-test-changes"
-version = "26.8.28"
+version = "26.12.4"
 dependencies = [
  "anyhow",
  "gix",
@@ -4014,7 +4014,7 @@ dependencies = [
 
 [[package]]
 name = "josh-test-webhook-client"
-version = "26.8.28"
+version = "26.12.4"
 dependencies = [
  "anyhow",
  "backon",
@@ -4034,7 +4034,7 @@ dependencies = [
 
 [[package]]
 name = "josh-test-webhook-service"
-version = "26.8.28"
+version = "26.12.4"
 dependencies = [
  "anyhow",
  "axum",
@@ -4053,7 +4053,7 @@ dependencies = [
 
 [[package]]
 name = "josh-view"
-version = "26.8.28"
+version = "26.12.4"
 dependencies = [
  "anyhow",
  "clap",
