@@ -8,18 +8,21 @@
 //! ([`MemOdb::flush`]), and at process exit ([`crate::FlushGuard`]).
 //!
 //! Packing itself runs on a background thread (see [`crate::flusher`]): the write path enqueues the
-//! work and keeps filtering, and a boundary flush blocks only until the pack is durable. The store's
-//! locks therefore guard concurrent access from every thread holding a transaction on the repository
-//! and from the flusher thread (which snapshots the buffered objects to pack them, then evicts
-//! them); the store is `Send + Sync` so its `Arc` can cross to the flusher.
+//! work and keeps filtering, and a boundary flush blocks until the pack is durable and visible
+//! through the repository's long-lived disk stores. The store's locks therefore guard concurrent
+//! access from every thread holding a transaction on the repository and from the flusher thread
+//! (which snapshots the buffered objects, packs and verifies them, then evicts the snapshot); the
+//! store is `Send + Sync` so its `Arc` can cross to the flusher.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+use anyhow::{Context, anyhow};
 use parking_lot::{Mutex, RwLock};
 
+use gix_features::threading::OwnShared;
 use gix_hash::ObjectId;
 use gix_object::Kind;
 
@@ -53,10 +56,13 @@ pub struct MemOdb {
     /// shared store serves transactions opened with different limits, so the bound is a budget
     /// for the objects directory and only ever tightens (see [`MemOdb::tighten_limit`]).
     limit: AtomicUsize,
-    /// The store's resolved object directory (`<commondir>/objects`, see
-    /// [`crate::pack::objects_dir`]), captured while the caller holds a repository handle; the
-    /// background flusher packs straight into it without opening one.
+    /// The store's resolved object directory (`<commondir>/objects`), shared with `disk_stores`.
     objects_dir: PathBuf,
+    /// Every long-lived repository store attached to this objects directory. A pack is not allowed
+    /// to replace buffered objects until each of these stores can read the snapshot.
+    disk_stores: Mutex<Vec<OwnShared<gix_odb::Store>>>,
+    pub(crate) packs: Arc<crate::packflow::PackRegistry>,
+    failed_attachment_pins: Mutex<Vec<crate::ReaderPin>>,
     /// Set while an overflow chunk is queued on or running in the background flusher, so the write
     /// path does not pile up redundant chunk requests every time the store crosses its limit.
     /// Cleared by the flusher once the chunk has packed and evicted.
@@ -75,9 +81,10 @@ impl MemOdb {
     /// Prefer [`crate::registry::shared`] for a repository josh filters into; this is for stores
     /// with a lifetime of their own (the distributed cache backend's repository, tests). `limit`
     /// bounds the total buffered object data, above which the store packs itself in the
-    /// background (`None` = unbounded); `objects_dir` is where flushes land.
-    pub fn new(limit: Option<usize>, objects_dir: PathBuf) -> Arc<MemOdb> {
-        Self::build(limit, objects_dir, None)
+    /// background (`None` = unbounded). Flushes install packs in `disk` and prove they are
+    /// readable through that same store before evicting memory.
+    pub fn new(limit: Option<usize>, disk: OwnShared<gix_odb::Store>) -> Arc<MemOdb> {
+        Self::build(limit, disk, None)
     }
 
     /// [`MemOdb::new`] plus a store to read through on a miss. Used for ephemeral transactions:
@@ -85,15 +92,15 @@ impl MemOdb {
     /// but they must still see the objects it buffers.
     pub fn chained(
         limit: Option<usize>,
-        objects_dir: PathBuf,
+        disk: OwnShared<gix_odb::Store>,
         read_through: Arc<MemOdb>,
     ) -> Arc<MemOdb> {
-        Self::build(limit, objects_dir, Some(read_through))
+        Self::build(limit, disk, Some(read_through))
     }
 
     pub(crate) fn build(
         limit: Option<usize>,
-        objects_dir: PathBuf,
+        disk: OwnShared<gix_odb::Store>,
         read_through: Option<Arc<MemOdb>>,
     ) -> Arc<MemOdb> {
         Arc::new(MemOdb {
@@ -102,11 +109,40 @@ impl MemOdb {
                 size: 0,
             }),
             limit: AtomicUsize::new(limit.unwrap_or(UNBOUNDED)),
-            objects_dir,
+            objects_dir: disk.path().to_owned(),
+            packs: crate::packflow::PackRegistry::new(disk.path().to_owned()),
+            failed_attachment_pins: Mutex::new(Vec::new()),
+            disk_stores: Mutex::new(vec![disk]),
             chunk_in_flight: AtomicBool::new(false),
             pack_lock: Mutex::new(()),
             read_through,
         })
+    }
+
+    pub(crate) fn attach_disk_store(&self, disk: OwnShared<gix_odb::Store>) {
+        {
+            let mut stores = self.disk_stores.lock();
+            if stores.iter().any(|store| OwnShared::ptr_eq(store, &disk)) {
+                return;
+            }
+            stores.push(disk.clone());
+        }
+        let mut pins = Vec::new();
+        loop {
+            pins.push(self.packs.pin());
+            match crate::packflow::refresh_store(&disk) {
+                Ok(()) if self.packs.generation() == pins.last().unwrap().generation() => return,
+                Ok(()) => continue,
+                Err(error) => {
+                    log::error!(
+                        "failed to refresh attached object store {}; retaining its pack generations: {error:#}",
+                        disk.path().display()
+                    );
+                    self.failed_attachment_pins.lock().append(&mut pins);
+                    return;
+                }
+            }
+        }
     }
 
     /// Lower the bound to `limit` if that is tighter. Called on every attach: honouring the
@@ -114,6 +150,22 @@ impl MemOdb {
     pub(crate) fn tighten_limit(&self, limit: Option<usize>) {
         self.limit
             .fetch_min(limit.unwrap_or(UNBOUNDED), Ordering::AcqRel);
+    }
+
+    pub fn reader_pin(self: &Arc<Self>) -> crate::ReaderPin {
+        self.packs.pin()
+    }
+
+    pub fn compact(self: &Arc<Self>) -> anyhow::Result<crate::CompactionOutcome> {
+        self.compact_with_options(crate::CompactionOptions::default())
+    }
+
+    pub fn compact_with_options(
+        self: &Arc<Self>,
+        options: crate::CompactionOptions,
+    ) -> anyhow::Result<crate::CompactionOutcome> {
+        let stores = self.disk_stores.lock().clone();
+        self.packs.compact(&stores, options)
     }
 
     /// Buffer `oid` and return whether the store has now exceeded its size limit, so the caller
@@ -184,11 +236,12 @@ impl MemOdb {
         self.inner.read().map.is_empty()
     }
 
-    /// Drain every in-memory object this store can see into a packfile on disk and evict it,
-    /// blocking until done: at an external-git boundary, and when a transaction that published a
-    /// ref ends. Everything *readable* through the store has to become durable, so a chained
-    /// store drains what it reads through too. Runs on the background flusher behind any queued
-    /// overflow chunks; a store holding nothing skips the round trip.
+    /// Drain every in-memory object this store can see into a packfile on disk, prove it readable
+    /// through every attached long-lived disk store, and only then evict it. Used at an
+    /// external-git boundary and when a transaction that published a ref ends. Everything
+    /// *readable* through the store has to become durable, so a chained store drains what it reads
+    /// through too. Runs on the background flusher behind any queued overflow chunks; a store
+    /// holding nothing skips the round trip.
     pub fn flush(self: &Arc<Self>) -> anyhow::Result<()> {
         if let Some(behind) = &self.read_through {
             behind.flush()?;
@@ -228,13 +281,51 @@ impl MemOdb {
         }
     }
 
-    /// Pack this store's currently-buffered objects into a packfile and evict them. Runs on the
-    /// background flusher, or inline at process exit, packing a snapshot of the buffers straight
-    /// into the object directory captured at construction (see [`crate::pack::write_snapshot`]) —
-    /// no repository handle involved. The snapshot shares the object buffers (`Arc`), and the
-    /// objects stay in the map while the pack is written, so concurrent reads keep resolving until
-    /// eviction — which happens only once the pack is on disk.
-    pub(crate) fn pack_to_disk(self: &Arc<Self>) -> anyhow::Result<()> {
+    fn verify_snapshot_visible(
+        &self,
+        stores: &[OwnShared<gix_odb::Store>],
+        snapshot: &Snapshot,
+        outcome: &crate::pack::PackWriteOutcome,
+    ) -> anyhow::Result<()> {
+        let location = match outcome {
+            crate::pack::PackWriteOutcome::Installed(pack) => format!("pack {}", pack.id),
+            crate::pack::PackWriteOutcome::NoNewObjects => "previously durable objects".to_owned(),
+        };
+        for store in stores {
+            let handle = store.to_handle();
+            let mut buffer = Vec::new();
+            for (oid, kind, data) in snapshot {
+                let object = gix_object::Find::try_find(&handle, oid, &mut buffer)
+                    .map_err(|error| anyhow!(error.to_string()))
+                    .with_context(|| {
+                        format!(
+                            "mem-odb visibility check failed for {location}, object {oid}, store {}",
+                            store.path().display()
+                        )
+                    })?
+                    .ok_or_else(|| {
+                        anyhow!(
+                            "mem-odb visibility check found no {location} object {oid} in store {}",
+                            store.path().display()
+                        )
+                    })?;
+                if object.kind != *kind || object.data != data.as_ref() {
+                    return Err(anyhow!(
+                        "mem-odb visibility check read the wrong contents for {location}, object {oid}, store {}",
+                        store.path().display()
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Pack this store's currently-buffered objects and evict them only after every attached
+    /// long-lived disk store can read the snapshot. Runs on the background flusher, or inline at
+    /// process exit. The snapshot shares the object buffers (`Arc`), and the objects stay in the
+    /// map throughout packing and visibility verification, so concurrent reads keep resolving and
+    /// any error retains the complete snapshot.
+    pub(crate) fn pack_to_disk(self: &Arc<Self>) -> anyhow::Result<crate::pack::PackWriteOutcome> {
         // One packer per store at a time: the flusher's own jobs are already serialised, but the
         // process-exit flush packs inline and would otherwise snapshot and evict concurrently.
         let _packing = self.pack_lock.lock();
@@ -248,7 +339,7 @@ impl MemOdb {
         let snapshot: Snapshot = {
             let inner = self.inner.read();
             if inner.map.is_empty() {
-                return Ok(());
+                return Ok(crate::pack::PackWriteOutcome::NoNewObjects);
             }
             inner
                 .map
@@ -257,18 +348,34 @@ impl MemOdb {
                 .collect()
         };
 
-        crate::pack::write_snapshot(&self.objects_dir, &snapshot)?;
-
-        // Evict exactly the snapshotted oids (now durable: packed just above, or already on disk).
-        // Writes that landed after the snapshot stay buffered for the next chunk or the drain, so a
-        // background chunk running concurrently with the write path never drops a live object.
-        let mut inner = self.inner.write();
-        for (oid, _, _) in &snapshot {
-            if let Some((_, data)) = inner.map.remove(oid) {
-                inner.size = inner.size.saturating_sub(data.len());
-            }
+        let outcome = crate::pack::write_snapshot(&self.objects_dir, &snapshot)?;
+        if let crate::pack::PackWriteOutcome::Installed(pack) = &outcome {
+            self.packs.register_flush(pack.clone())?;
         }
-        Ok(())
+        loop {
+            let stores = self.disk_stores.lock().clone();
+            self.verify_snapshot_visible(&stores, &snapshot, &outcome)?;
+
+            // An attachment added during verification has to be included before eviction. Hold the
+            // attachment lock only for this final pointer comparison and in-memory update, never I/O.
+            let stores_guard = self.disk_stores.lock();
+            if stores_guard.len() != stores.len()
+                || !stores_guard
+                    .iter()
+                    .zip(&stores)
+                    .all(|(current, verified)| OwnShared::ptr_eq(current, verified))
+            {
+                drop(stores_guard);
+                continue;
+            }
+            let mut inner = self.inner.write();
+            for (oid, _, _) in &snapshot {
+                if let Some((_, data)) = inner.map.remove(oid) {
+                    inner.size = inner.size.saturating_sub(data.len());
+                }
+            }
+            return Ok(outcome);
+        }
     }
 }
 
@@ -283,7 +390,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let repo = gix::init(dir.path()).unwrap();
 
-        let store = MemOdb::new(None, crate::pack::objects_dir(&repo));
+        let store = MemOdb::new(None, repo.objects.store());
 
         let ids: Vec<ObjectId> = (0..4)
             .map(|i| store.write(Kind::Blob, format!("in-memory blob {i}").as_bytes()))
@@ -309,6 +416,67 @@ mod tests {
 
         // The store is drained: a second flush is a no-op.
         store.flush().unwrap();
+    }
+
+    #[test]
+    fn pack_write_reports_installed_and_deduplicated_noop() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = gix::init(dir.path()).unwrap();
+        let store = MemOdb::new(None, repo.objects.store());
+
+        let id = store.write(Kind::Blob, b"deduplicated");
+        let pack = match store.pack_to_disk().unwrap() {
+            crate::pack::PackWriteOutcome::Installed(pack) => pack,
+            crate::pack::PackWriteOutcome::NoNewObjects => panic!("first write installed no pack"),
+        };
+        assert_eq!(pack.objects, 1);
+        assert_eq!(
+            pack.bytes,
+            std::fs::metadata(&pack.pack_path).unwrap().len()
+        );
+        assert!(pack.pack_path.is_file());
+        assert!(pack.index_path.is_file());
+
+        assert_eq!(store.write(Kind::Blob, b"deduplicated"), id);
+        assert_eq!(
+            store.pack_to_disk().unwrap(),
+            crate::pack::PackWriteOutcome::NoNewObjects
+        );
+        assert!(!store.contains(&id));
+        assert_eq!(
+            store.pack_to_disk().unwrap(),
+            crate::pack::PackWriteOutcome::NoNewObjects
+        );
+    }
+
+    #[test]
+    fn visibility_failure_retains_snapshot_and_explicit_flush_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        gix::init(dir.path()).unwrap();
+        let options = gix::open::Options::isolated()
+            .object_store_slots(gix::odb::store::init::Slots::Given(1));
+        let repo = gix::ThreadSafeRepository::open_opts(dir.path(), options).unwrap();
+        let store = MemOdb::new(None, repo.objects.clone());
+
+        store.write(Kind::Blob, b"first pack");
+        assert!(matches!(
+            store.pack_to_disk().unwrap(),
+            crate::pack::PackWriteOutcome::Installed(_)
+        ));
+
+        let second = store.write(Kind::Blob, b"second pack cannot be loaded");
+        let error = store.flush().unwrap_err();
+        assert!(
+            format!("{error:#}").contains("slotmap turned out to be too small"),
+            "unexpected flush error: {error:#}"
+        );
+        assert!(store.contains(&second));
+        assert_eq!(
+            &*store.get(&second).unwrap().1,
+            b"second pack cannot be loaded"
+        );
+        assert!(disk_blob(dir.path(), second).is_some());
+        assert!(repo.to_thread_local().find_object(second).is_err());
     }
 
     /// A linked worktree's gitdir has no `objects/` of its own, so [`crate::pack::objects_dir`]
@@ -344,7 +512,7 @@ mod tests {
         // The worktree's gitdir differs from its common dir (the main gitdir).
         assert_ne!(wt_repo.git_dir(), wt_repo.common_dir());
 
-        let store = MemOdb::new(None, crate::pack::objects_dir(&wt_repo));
+        let store = MemOdb::new(None, wt_repo.objects.store());
         let id = store.write(Kind::Blob, b"worktree blob");
 
         // Must not fail on the (nonexistent) per-worktree objects/pack directory.
@@ -363,7 +531,7 @@ mod tests {
         let repo = gix::init(dir.path()).unwrap();
 
         // A 16-byte limit: each 100-byte blob overflows it, so every write enqueues a pack.
-        let store = MemOdb::new(Some(16), crate::pack::objects_dir(&repo));
+        let store = MemOdb::new(Some(16), repo.objects.store());
 
         // The write overflowed and enqueued a background pack; it lands on the flusher thread, so
         // poll a fresh on-disk view until the object appears.
@@ -388,7 +556,7 @@ mod tests {
     fn flush_leaves_only_pack_and_idx() {
         let dir = tempfile::tempdir().unwrap();
         let repo = gix::init(dir.path()).unwrap();
-        let store = MemOdb::new(None, crate::pack::objects_dir(&repo));
+        let store = MemOdb::new(None, repo.objects.store());
 
         store.write(Kind::Blob, b"some blob");
         store.flush().unwrap();
@@ -413,10 +581,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let repo = gix::init(dir.path()).unwrap();
 
-        let shared = MemOdb::new(None, crate::pack::objects_dir(&repo));
+        let shared = MemOdb::new(None, repo.objects.store());
         let behind = shared.write(Kind::Blob, b"shared blob");
 
-        let private = MemOdb::chained(None, crate::pack::objects_dir(&repo), shared.clone());
+        let private = MemOdb::chained(None, repo.objects.store(), shared.clone());
         let own = private.write(Kind::Blob, b"private blob");
 
         assert!(private.contains(&behind));
@@ -442,7 +610,7 @@ mod tests {
     fn limit_only_tightens() {
         let dir = tempfile::tempdir().unwrap();
         let repo = gix::init(dir.path()).unwrap();
-        let store = MemOdb::new(None, crate::pack::objects_dir(&repo));
+        let store = MemOdb::new(None, repo.objects.store());
 
         assert_eq!(store.limit.load(Ordering::Acquire), UNBOUNDED);
         store.tighten_limit(Some(64));
