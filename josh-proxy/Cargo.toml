@@ -66,6 +66,7 @@ josh-graphql.workspace = true
 [dev-dependencies]
 anyhow.workspace = true
 rand.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 
 [features]
 

@@ -4,7 +4,7 @@ use josh_proxy::upstream::{RemoteAuth, RepoUpdate};
 use josh_proxy::{FetchError, TmpGitNamespace};
 
 use clap::Parser;
-use tokio::sync::broadcast;
+use tokio::sync::mpsc;
 use tracing_futures::Instrument;
 
 use std::collections::HashMap;
@@ -12,13 +12,29 @@ use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-async fn shutdown_signal(shutdown_tx: broadcast::Sender<()>) {
-    // Wait for the CTRL+C signal
+async fn shutdown_signal(shutdown_tx: mpsc::Sender<josh_proxy::housekeeping::Request>) {
     tokio::signal::ctrl_c()
         .await
         .expect("failed to install CTRL+C signal handler");
-    let _ = shutdown_tx.send(());
-    println!("shutdown_signal");
+    eprintln!("shutdown requested, draining connections (press Ctrl-C again to force quit)");
+
+    let (shutdown_ack_tx, shutdown_ack_rx) = tokio::sync::oneshot::channel();
+    if shutdown_tx
+        .send(josh_proxy::housekeeping::Request::Shutdown(shutdown_ack_tx))
+        .await
+        .is_err()
+    {
+        tracing::warn!("housekeeping actor already terminated");
+        return;
+    }
+
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {
+            eprintln!("forcing shutdown, skipping repack");
+            std::process::exit(130);
+        }
+        _ = shutdown_ack_rx => {}
+    }
 }
 
 fn init_trace() -> Option<opentelemetry_sdk::trace::SdkTracerProvider> {
@@ -134,8 +150,11 @@ async fn run_proxy(args: josh_proxy::cli::Args) -> anyhow::Result<i32> {
 
     let (io_thread_tx, io_thread_rx) = tokio::sync::mpsc::unbounded_channel();
     let io_thread = tokio::task::spawn_blocking(move || io_thread(io_thread_rx));
+
+    let background = !args.no_background;
     let (housekeeping, housekeeping_request) =
-        josh_proxy::housekeeping::Actor::new(local.clone(), args.gc);
+        josh_proxy::housekeeping::Actor::new(local.clone(), args.gc, background);
+    let housekeeping_shutdown = housekeeping_request.clone();
 
     josh_proxy::service::create_repo(&local, None)?;
     // The proxy serves many concurrent transactions and should keep the cache hot rather than
@@ -149,9 +168,9 @@ async fn run_proxy(args: josh_proxy::cli::Args) -> anyhow::Result<i32> {
         .require_auth(args.require_auth)
         .cache_duration(args.cache_duration)
         .io_thread_tx(io_thread_tx)
-        .maybe_housekeeping_request(
-            (args.gc && !args.no_background).then_some(housekeeping_request),
-        )
+        // Request-driven repacks are available whenever gc is enabled; with --no-background
+        // they are the only kind.
+        .maybe_housekeeping_request(args.gc.then_some(housekeeping_request))
         .maybe_filter_prefix(args.filter_prefix)
         .maybe_poll_user(args.poll_user)
         .http_retry(args.http_retry)
@@ -160,27 +179,46 @@ async fn run_proxy(args: josh_proxy::cli::Args) -> anyhow::Result<i32> {
     // Create axum router
     let app = josh_proxy::service::make_service_router(proxy_service.clone());
 
-    let (shutdown_tx, _shutdown_rx) = broadcast::channel(1);
-
     let addr: SocketAddr = format!("[::]:{}", args.port).parse()?;
     let listener = make_listener(addr)?;
 
-    let server_future = async move { axum::serve(listener, app).await.context("Server error") };
+    // Housekeeping runs as its own task so that a repack in flight when the shutdown below
+    // is requested is awaited instead of being dropped with the select! branch.
+    let mut housekeeping_task = tokio::spawn(housekeeping.run());
+
+    let server_future = async move {
+        axum::serve(listener, app)
+            .with_graceful_shutdown(shutdown_signal(housekeeping_shutdown))
+            .await
+            .context("Server error")
+    };
 
     eprintln!("Now listening on {}", addr);
 
-    if args.no_background {
-        tokio::select!(
-            r = server_future => eprintln!("http server exited: {:?}", r),
-            _ = shutdown_signal(shutdown_tx) => eprintln!("shutdown requested"),
-        );
+    let wait_for_housekeeping = if background {
+        tokio::select! {
+            r = &mut housekeeping_task => {
+                eprintln!("run_housekeeping exited: {:?}", r);
+                false
+            }
+            r = run_polling(proxy_service.clone()) => {
+                eprintln!("run_polling exited: {:?}", r);
+                false
+            }
+            r = server_future => {
+                eprintln!("http server exited: {:?}", r);
+                true
+            }
+        }
     } else {
-        tokio::select!(
-            r = housekeeping.run() => eprintln!("run_housekeeping exited: {:?}", r),
-            r = run_polling(proxy_service.clone()) => eprintln!("run_polling exited: {:?}", r),
-            r = server_future => eprintln!("http server exited: {:?}", r),
-            _ = shutdown_signal(shutdown_tx) => eprintln!("shutdown requested"),
-        );
+        let r = server_future.await;
+        eprintln!("http server exited: {:?}", r);
+        true
+    };
+
+    if wait_for_housekeeping {
+        let r = housekeeping_task.await;
+        eprintln!("run_housekeeping exited: {:?}", r);
     }
 
     // Drop our last reference to the proxy service so that the io thread's

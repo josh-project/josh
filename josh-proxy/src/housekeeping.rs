@@ -6,13 +6,13 @@ use std::path::{Path, PathBuf};
 const OVERLAY_PACK_GC_THRESHOLD: usize = (josh_core::cache::GIX_PACK_SLOTS as usize)
     .div_ceil(10)
     .next_multiple_of(100);
-const REPACK_REQUEST_INTERVAL: std::time::Duration = std::time::Duration::from_secs(10);
 const PERIODIC_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
 const GC_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60 * 60);
 
-#[derive(Debug, PartialEq, Eq)]
-enum Request {
+#[derive(Debug)]
+pub enum Request {
     RepackIfNeeded,
+    Shutdown(tokio::sync::oneshot::Sender<()>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -25,21 +25,27 @@ enum Operation {
 pub struct Actor {
     repo_path: PathBuf,
     gc: bool,
+    background: bool,
     cache: std::sync::Arc<CacheStack>,
     receiver: tokio::sync::mpsc::Receiver<Request>,
 }
 
 impl Actor {
-    pub fn new(repo_path: PathBuf, gc: bool) -> (Self, ThrottledRequest) {
-        let (request, receiver) = ThrottledRequest::channel();
+    pub fn new(
+        repo_path: PathBuf,
+        gc: bool,
+        background: bool,
+    ) -> (Self, tokio::sync::mpsc::Sender<Request>) {
+        let (sender, receiver) = tokio::sync::mpsc::channel(1);
         (
             Self {
                 repo_path,
                 gc,
+                background,
                 cache: std::sync::Arc::new(CacheStack::default()),
                 receiver,
             },
-            request,
+            sender,
         )
     }
 
@@ -48,12 +54,11 @@ impl Actor {
         maintenance.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut gc = tokio::time::interval(GC_INTERVAL);
         gc.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        let mut on_demand_open = true;
 
         loop {
             tokio::select! {
                 biased;
-                _ = maintenance.tick() => {
+                _ = maintenance.tick(), if self.background => {
                     execute_periodic(
                         Operation::PeriodicMaintenance,
                         &mut maintenance,
@@ -61,15 +66,17 @@ impl Actor {
                         &self.cache,
                     ).await?;
                 }
-                _ = gc.tick(), if self.gc => {
-                    execute_periodic(
+                _ = gc.tick(), if self.background && self.gc => {
+                    if let Err(error) = execute_periodic(
                         Operation::PeriodicGc,
                         &mut gc,
                         &self.repo_path,
                         &self.cache,
-                    ).await?;
+                    ).await {
+                        tracing::error!("periodic repack failed: {error:#}");
+                    }
                 }
-                request = self.receiver.recv(), if on_demand_open => {
+                request = self.receiver.recv() => {
                     match request {
                         Some(Request::RepackIfNeeded) => {
                             if let Err(error) = execute(
@@ -80,7 +87,20 @@ impl Actor {
                                 tracing::error!("on-demand housekeeping failed: {error:#}");
                             }
                         }
-                        None => on_demand_open = false,
+                        Some(Request::Shutdown(reply)) => {
+                            // The final repack is not throttled, but still only repacks once
+                            // the pack count crosses the threshold.
+                            if let Err(error) = execute(
+                                Operation::RepackIfNeeded,
+                                &self.repo_path,
+                                &self.cache,
+                            ).await {
+                                tracing::error!("shutdown repack failed: {error:#}");
+                            }
+                            let _ = reply.send(());
+                            return Ok(());
+                        }
+                        None => return Ok(()),
                     }
                 }
             }
@@ -110,44 +130,9 @@ async fn execute_periodic(
     repo_path: &Path,
     cache: &std::sync::Arc<CacheStack>,
 ) -> anyhow::Result<()> {
-    execute(operation, repo_path, cache).await?;
+    let result = execute(operation, repo_path, cache).await;
     timer.reset();
-    Ok(())
-}
-
-#[derive(Clone)]
-pub struct ThrottledRequest {
-    sender: tokio::sync::mpsc::Sender<Request>,
-    last_sent: std::sync::Arc<std::sync::Mutex<Option<std::time::Instant>>>,
-}
-
-impl ThrottledRequest {
-    fn channel() -> (Self, tokio::sync::mpsc::Receiver<Request>) {
-        let (sender, receiver) = tokio::sync::mpsc::channel(1);
-        (
-            Self {
-                sender,
-                last_sent: Default::default(),
-            },
-            receiver,
-        )
-    }
-
-    pub fn repack_if_needed(&self) {
-        self.repack_if_needed_at(std::time::Instant::now());
-    }
-
-    fn repack_if_needed_at(&self, now: std::time::Instant) {
-        let mut last_sent = self.last_sent.lock().unwrap();
-        if last_sent
-            .is_some_and(|last| now.saturating_duration_since(last) < REPACK_REQUEST_INTERVAL)
-        {
-            return;
-        }
-        if self.sender.try_send(Request::RepackIfNeeded).is_ok() {
-            *last_sent = Some(now);
-        }
-    }
+    result
 }
 
 macro_rules! trace_object_count {
@@ -357,6 +342,17 @@ fn run_maintenance(
     Ok(())
 }
 
+/// Whether the repository has any pack files. `git multi-pack-index write` fails on
+/// repositories without packs, so it is only run when this is the case.
+fn has_packs(repo_path: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(repo_path.join("objects").join("pack")) else {
+        return false;
+    };
+    entries
+        .filter_map(std::io::Result::ok)
+        .any(|entry| entry.path().extension().is_some_and(|ext| ext == "pack"))
+}
+
 #[tracing::instrument(name = "housekeeping_repack", skip_all)]
 fn run_repack(repo_path: &Path) -> anyhow::Result<()> {
     const CRUFT_PACK_SIZE: usize = 1024 * 1024 * 64;
@@ -377,21 +373,23 @@ fn run_repack(repo_path: &Path) -> anyhow::Result<()> {
                 "--keep-unreachable",
                 "--pack-kept-objects",
                 "--no-write-bitmap-index",
-                "--threads=4"
+                "--threads=4",
             ]
         ),
         "mirror",
         "repack"
     );
 
-    trace_command_result!(
-        run_command(
-            &mirror_path,
-            &["git", "multi-pack-index", "write", "--bitmap"]
-        ),
-        "mirror",
-        "multi_pack_index"
-    );
+    if has_packs(&mirror_path) {
+        trace_command_result!(
+            run_command(
+                &mirror_path,
+                &["git", "multi-pack-index", "write", "--bitmap"]
+            ),
+            "mirror",
+            "multi_pack_index"
+        );
+    }
 
     trace_command_result!(
         run_command_env(
@@ -413,15 +411,17 @@ fn run_repack(repo_path: &Path) -> anyhow::Result<()> {
         "repack"
     );
 
-    trace_command_result!(
-        run_command_env(
-            &overlay_path,
-            &["git", "multi-pack-index", "write"],
-            &overlay_git_env
-        ),
-        "overlay",
-        "multi_pack_index"
-    );
+    if has_packs(&overlay_path) {
+        trace_command_result!(
+            run_command_env(
+                &overlay_path,
+                &["git", "multi-pack-index", "write"],
+                &overlay_git_env
+            ),
+            "overlay",
+            "multi_pack_index"
+        );
+    }
 
     let final_object_count: ParsedCommandResult<CountObjectsOutput> =
         run_command(&mirror_path, &["git", "count-objects", "-v"]).into();
@@ -487,50 +487,88 @@ mod tests {
         assert!(super::repack_needed(&object_count));
     }
 
-    #[test]
-    fn throttled_request_shares_ten_second_interval_across_clones() {
-        let (request, mut receiver) = super::ThrottledRequest::channel();
-        let now = std::time::Instant::now();
-        let clone = request.clone();
+    #[tokio::test]
+    async fn actor_handles_full_and_closed_request_channels() {
+        let tmp = tempfile::tempdir().unwrap();
+        gix::init_bare(tmp.path().join("mirror")).unwrap();
+        gix::init_bare(tmp.path().join("overlay")).unwrap();
+        let (actor, request) = super::Actor::new(tmp.path().to_owned(), false, false);
 
-        request.repack_if_needed_at(now);
-        assert!(matches!(
-            receiver.try_recv(),
-            Ok(super::Request::RepackIfNeeded)
-        ));
+        // Fill the capacity-one channel; the second request is dropped because it is full.
+        request.try_send(super::Request::RepackIfNeeded).unwrap();
+        request
+            .try_send(super::Request::RepackIfNeeded)
+            .unwrap_err();
 
-        clone.repack_if_needed_at(now + std::time::Duration::from_secs(9));
-        assert!(matches!(
-            receiver.try_recv(),
-            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
-        ));
+        let task = tokio::spawn(actor.run());
+        // The shutdown request is delivered even though a request is still queued, and the
+        // actor terminates once it is handled. The empty repositories need no repack.
+        let (reply, result) = tokio::sync::oneshot::channel();
+        request.send(super::Request::Shutdown(reply)).await.unwrap();
+        result.await.unwrap();
+        task.await.unwrap().unwrap();
 
-        clone.repack_if_needed_at(now + std::time::Duration::from_secs(10));
-        assert!(matches!(
-            receiver.try_recv(),
-            Ok(super::Request::RepackIfNeeded)
-        ));
+        let (actor, request) = super::Actor::new(tmp.path().join("missing"), false, false);
+        drop(request);
+        actor.run().await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn periodic_operations_follow_background_flag() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (actor, request) = super::Actor::new(tmp.path().join("missing"), true, false);
+        let task = tokio::spawn(actor.run());
+
+        // Let far more than one interval elapse. A periodic operation would fail on the
+        // missing repository and terminate the actor with an error.
+        tokio::time::advance(super::GC_INTERVAL * 2).await;
+
+        // The actor is still alive to attempt the final repack. Its failure is logged, and
+        // shutdown is still acknowledged, proving no periodic operation ran before it.
+        let (reply, result) = tokio::sync::oneshot::channel();
+        request.send(super::Request::Shutdown(reply)).await.unwrap();
+        result.await.unwrap();
+        task.await.unwrap().unwrap();
+
+        let (actor, _request) = super::Actor::new(tmp.path().join("missing"), false, true);
+        // Periodic maintenance fails on the missing repository and terminates the actor,
+        // proving the periodic timers are active in background mode.
+        actor.run().await.unwrap_err();
+    }
+
+    fn init_repo_with_loose_blob(repo_path: &std::path::Path) {
+        let repo = gix::init_bare(repo_path).unwrap();
+        repo.write_blob(b"hello").unwrap();
     }
 
     #[test]
-    fn throttled_request_ignores_full_and_disconnected_channels() {
-        let (request, mut receiver) = super::ThrottledRequest::channel();
-        let now = std::time::Instant::now();
+    fn run_repack_packs_repositories() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mirror = tmp.path().join("mirror");
+        let overlay = tmp.path().join("overlay");
+        init_repo_with_loose_blob(&mirror);
+        gix::init_bare(&overlay).unwrap();
 
-        request.repack_if_needed_at(now);
-        request.repack_if_needed_at(now + std::time::Duration::from_secs(10));
-        assert!(matches!(
-            receiver.try_recv(),
-            Ok(super::Request::RepackIfNeeded)
-        ));
+        super::run_repack(tmp.path()).unwrap();
 
-        request.repack_if_needed_at(now + std::time::Duration::from_secs(11));
-        assert!(matches!(
-            receiver.try_recv(),
-            Ok(super::Request::RepackIfNeeded)
-        ));
+        assert!(super::has_packs(&mirror));
+        assert!(mirror.join("objects/pack/multi-pack-index").exists());
+        // The overlay has no objects of its own, so no pack or multi-pack-index is written.
+        assert!(!super::has_packs(&overlay));
+    }
 
-        drop(receiver);
-        request.repack_if_needed_at(now + std::time::Duration::from_secs(30));
+    #[test]
+    fn run_repack_continues_after_command_failures() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mirror = tmp.path().join("mirror");
+        init_repo_with_loose_blob(&mirror);
+        // The overlay directory exists but is not a git repository, so the overlay repack
+        // fails.
+        std::fs::create_dir(tmp.path().join("overlay")).unwrap();
+
+        super::run_repack(tmp.path()).unwrap();
+
+        // The mirror was still repacked; the overlay failure was only logged.
+        assert!(super::has_packs(&mirror));
     }
 }
