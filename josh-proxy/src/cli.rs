@@ -29,15 +29,33 @@ pub struct Args {
     pub require_auth: bool,
     #[arg(
         long,
-        help = "Disable all background maintenance and continuous packflow; sustained-write production use is unsupported"
+        help = "Disable all background maintenance and continuous packflow; flushes fail at the hard limit rather than wait"
     )]
     pub no_background: bool,
     #[arg(
         long,
         default_value_t = 32,
-        help = "Compact an overlay whenever its logical pack count reaches this soft limit (minimum 2)"
+        help = "Compact an overlay whenever its logical pack count reaches this soft limit (positive and below hard)"
     )]
     pub packflow_soft_packs: usize,
+    #[arg(
+        long,
+        default_value_t = 128,
+        help = "Hold new client pack production at this physical pack pressure (must exceed the soft limit)"
+    )]
+    pub packflow_hard_packs: usize,
+    #[arg(
+        long,
+        default_value_t = 1024,
+        help = "Hold new cache-miss filtering work when retained MemOdb bytes reach this many MiB"
+    )]
+    pub packflow_memory_high_mib: usize,
+    #[arg(
+        long,
+        default_value_t = 60000,
+        help = "Maximum milliseconds a producer waits for packflow admission before failing explicitly"
+    )]
+    pub packflow_admission_timeout_ms: u64,
     #[arg(
         long,
         default_value_t = 1000,
