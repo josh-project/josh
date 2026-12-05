@@ -115,6 +115,30 @@ fn test_scalar_roots_roundtrip() -> anyhow::Result<()> {
 }
 
 #[test]
+fn test_integer_scalars_are_plaintext_decimal() -> anyhow::Result<()> {
+    macro_rules! check_integers {
+        ($ty:ty, $values:expr) => {
+            for value in $values {
+                let encoded = to_value(&value)?;
+                assert_eq!(encoded, GitValue::blob_from_str(value.to_string()));
+                assert_eq!(from_value::<$ty>(&encoded)?, value);
+            }
+        };
+    }
+
+    check_integers!(i8, [i8::MIN, -1, 0, i8::MAX]);
+    check_integers!(i16, [i16::MIN, -1, 0, i16::MAX]);
+    check_integers!(i32, [i32::MIN, -1, 0, i32::MAX]);
+    check_integers!(i64, [i64::MIN, -1, 0, i64::MAX]);
+    check_integers!(u8, [0, 1, u8::MAX]);
+    check_integers!(u16, [0, 1, u16::MAX]);
+    check_integers!(u32, [0, 1, u32::MAX]);
+    check_integers!(u64, [0, 1, u64::MAX]);
+
+    Ok(())
+}
+
+#[test]
 fn test_borrowed_str_field() -> anyhow::Result<()> {
     #[derive(Deserialize)]
     struct Borrowed<'a> {
