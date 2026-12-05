@@ -114,6 +114,7 @@ Write a custom header into the commit (h/t https://github.com/Byron/gitoxide/blo
 
   $ git log --graph --oneline --decorate filtered re-filtered master
   * 63982dc (filtered) second
-  * 73007fa initial
+   \ 
+    * 73007fa initial
   * f2fd7b2 (HEAD -> master, re-filtered) second
   * 7d7c929 initial

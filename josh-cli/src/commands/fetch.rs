@@ -87,7 +87,10 @@ pub fn handle_fetch(
     transaction.create_symref(&head_ref, &default_branch_ref, "josh remote HEAD")?;
     transaction.create_symref(
         &format!("refs/namespaces/josh-{}/{}", args.remote, "HEAD"),
-        &format!("refs/heads/{}", default_branch),
+        &format!(
+            "refs/namespaces/josh-{}/refs/heads/{}",
+            args.remote, default_branch
+        ),
         "josh remote HEAD",
     )?;
 
