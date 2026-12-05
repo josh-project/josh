@@ -34,7 +34,7 @@ RUN apk add --no-cache \
     libgcc
 
 # Update check: https://github.com/git/git/tags
-ARG GIT_VERSION=2.50.0
+ARG GIT_VERSION=2.56.1
 ENV PATH=${PATH}:/opt/git-install/bin
 WORKDIR /usr/src/git
 RUN <<EOF
@@ -48,8 +48,9 @@ make configure
     --without-tcltk \
     --prefix=/opt/git-install \
     --exec-prefix=/opt/git-install
-make -j$(nproc)
-make install
+# NO_RUST: Git 2.56+ Rust components need cargo; keep the git build C-only
+make -j$(nproc) NO_RUST=1
+make install NO_RUST=1
 mkdir /opt/git-install/etc
 git config -f /opt/git-install/etc/gitconfig --add safe.directory "*"
 git config -f /opt/git-install/etc/gitconfig protocol.file.allow "always"
