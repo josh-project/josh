@@ -23,11 +23,11 @@ pub struct Args {
     pub local: Option<String>,
     #[arg(name = "poll", long)]
     pub poll_user: Option<String>,
-    #[arg(long, help = "Run git gc during maintenance")]
+    #[arg(long, help = "Run git gc during maintenance and at shutdown")]
     pub gc: bool,
     #[arg(long)]
     pub require_auth: bool,
-    #[arg(long)]
+    #[arg(long, help = "Disable background polling and periodic maintenance")]
     pub no_background: bool,
 
     #[arg(short, help = "DEPRECATED - no effect!")]

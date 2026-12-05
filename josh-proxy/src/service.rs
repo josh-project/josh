@@ -33,6 +33,43 @@ pub type Polls = Arc<std::sync::Mutex<HashSet<(String, crate::auth::Handle, Stri
 
 pub type HeadsMap = Arc<RwLock<HashMap<String, String>>>;
 
+const REPACK_REQUEST_INTERVAL: std::time::Duration = std::time::Duration::from_secs(10);
+
+#[derive(Clone)]
+struct ThrottledRequest {
+    sender: tokio::sync::mpsc::Sender<crate::housekeeping::Request>,
+    last_sent: Arc<std::sync::Mutex<Option<std::time::Instant>>>,
+}
+
+impl ThrottledRequest {
+    fn new(sender: tokio::sync::mpsc::Sender<crate::housekeeping::Request>) -> Self {
+        Self {
+            sender,
+            last_sent: Default::default(),
+        }
+    }
+
+    fn repack_if_needed(&self) {
+        self.repack_if_needed_at(std::time::Instant::now());
+    }
+
+    fn repack_if_needed_at(&self, now: std::time::Instant) {
+        let mut last_sent = self.last_sent.lock().unwrap();
+        if last_sent
+            .is_some_and(|last| now.saturating_duration_since(last) < REPACK_REQUEST_INTERVAL)
+        {
+            return;
+        }
+        if self
+            .sender
+            .try_send(crate::housekeeping::Request::RepackIfNeeded)
+            .is_ok()
+        {
+            *last_sent = Some(now);
+        }
+    }
+}
+
 #[derive(Serialize, Clone, Debug)]
 pub enum JoshProxyUpstream {
     Http(String),
@@ -168,7 +205,7 @@ pub struct JoshProxyService {
     pub filter_permits: Arc<tokio::sync::Semaphore>,
     pub poll: Polls,
     pub io_thread_tx: Option<tokio::sync::mpsc::UnboundedSender<IoCleanup>>,
-    pub housekeeping_request: Option<crate::housekeeping::ThrottledRequest>,
+    housekeeping_request: Option<ThrottledRequest>,
     pub http_retry: usize,
 }
 
@@ -184,7 +221,7 @@ pub fn make_service(
     filter_prefix: Option<String>,
     git_capabilities: Option<GitCapabilities>,
     io_thread_tx: Option<tokio::sync::mpsc::UnboundedSender<IoCleanup>>,
-    housekeeping_request: Option<crate::housekeeping::ThrottledRequest>,
+    housekeeping_request: Option<tokio::sync::mpsc::Sender<crate::housekeeping::Request>>,
     http_retry: Option<usize>,
 ) -> anyhow::Result<Arc<JoshProxyService>> {
     let cache = Arc::new(cache.unwrap_or_default());
@@ -235,7 +272,7 @@ pub fn make_service(
         filter_permits: Arc::new(tokio::sync::Semaphore::new(10)),
         poll: Default::default(),
         io_thread_tx,
-        housekeeping_request,
+        housekeeping_request: housekeeping_request.map(ThrottledRequest::new),
         http_retry: http_retry.unwrap_or(3),
     }))
 }
@@ -549,7 +586,7 @@ pub struct NamespacedRefs {
     ns: Arc<TmpGitNamespace>,
     refs: Vec<(String, gix_hash::ObjectId)>,
     head_symref: (String, String),
-    housekeeping_request: Option<crate::housekeeping::ThrottledRequest>,
+    housekeeping_request: Option<ThrottledRequest>,
 }
 
 impl NamespacedRefs {
@@ -1630,4 +1667,52 @@ pub fn make_service_router(proxy_service: Arc<JoshProxyService>) -> Router {
                 .on_failure(()),
         )
         .with_state(proxy_service.clone())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn throttled_request_shares_interval_and_handles_channel_backpressure() {
+        let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
+        let request = super::ThrottledRequest::new(sender);
+        let now = std::time::Instant::now();
+        let clone = request.clone();
+
+        request.repack_if_needed_at(now);
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(crate::housekeeping::Request::RepackIfNeeded)
+        ));
+
+        clone.repack_if_needed_at(now + std::time::Duration::from_secs(9));
+        assert!(matches!(
+            receiver.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+        ));
+
+        clone.repack_if_needed_at(now + std::time::Duration::from_secs(10));
+        request.repack_if_needed_at(now + std::time::Duration::from_secs(20));
+        assert_eq!(
+            *request.last_sent.lock().unwrap(),
+            Some(now + std::time::Duration::from_secs(10))
+        );
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(crate::housekeeping::Request::RepackIfNeeded)
+        ));
+
+        // The full channel did not update the timestamp, so the next request is accepted.
+        request.repack_if_needed_at(now + std::time::Duration::from_secs(21));
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(crate::housekeeping::Request::RepackIfNeeded)
+        ));
+
+        drop(receiver);
+        request.repack_if_needed_at(now + std::time::Duration::from_secs(30));
+        assert_eq!(
+            *request.last_sent.lock().unwrap(),
+            Some(now + std::time::Duration::from_secs(21))
+        );
+    }
 }

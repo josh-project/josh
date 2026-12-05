@@ -8,9 +8,9 @@
         --remote <REMOTE>                  
         --local <LOCAL>                    
         --poll <poll>                      
-        --gc                               Run git gc during maintenance
+        --gc                               Run git gc during maintenance and at shutdown
         --require-auth                     
-        --no-background                    
+        --no-background                    Disable background polling and periodic maintenance
     -n <N>                                 DEPRECATED - no effect!
         --port <PORT>                      [default: 8000]
     -c, --cache-duration <CACHE_DURATION>  Duration between forced cache refresh [default: 0]
