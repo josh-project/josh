@@ -2,6 +2,16 @@
 
 This page covers breaking changes introduced in recent releases and how to adapt to them.
 
+## `:rev()` filters require concrete object IDs
+
+*Applies when upgrading from r26.08.28 to r26.12.04.*
+
+The filter algebra no longer retains unresolved ref names or resolves them later against another
+repository. A serialized `:rev(...)` expression must contain a concrete object ID.
+
+**How to migrate:** Resolve ref names to commit IDs before constructing or serializing `:rev()`
+filters.
+
 ## `josh pull` moved to `josh changes pull`
 
 *Applies when upgrading from r26.07.28 to r26.08.28.*
