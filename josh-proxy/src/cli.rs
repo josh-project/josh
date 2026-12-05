@@ -23,12 +23,27 @@ pub struct Args {
     pub local: Option<String>,
     #[arg(name = "poll", long)]
     pub poll_user: Option<String>,
-    #[arg(long, help = "Run git gc during maintenance")]
+    #[arg(long, help = "Run hourly mirror git gc during maintenance")]
     pub gc: bool,
     #[arg(long)]
     pub require_auth: bool,
-    #[arg(long)]
+    #[arg(
+        long,
+        help = "Disable all background maintenance and continuous packflow; sustained-write production use is unsupported"
+    )]
     pub no_background: bool,
+    #[arg(
+        long,
+        default_value_t = 32,
+        help = "Compact an overlay whenever its logical pack count reaches this soft limit (minimum 2)"
+    )]
+    pub packflow_soft_packs: usize,
+    #[arg(
+        long,
+        default_value_t = 1000,
+        help = "Base delay in milliseconds for exponential compaction retries (minimum 1)"
+    )]
+    pub packflow_retry_base_ms: u64,
 
     #[arg(short, help = "DEPRECATED - no effect!")]
     _n: Option<String>,
