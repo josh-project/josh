@@ -108,7 +108,8 @@ Test that we can fetch the split refs back
   | |/|   
   | * | Change-Id: 1234  c61c37f4a3d5eb447f41dde15620eee1a181d60b
   | |/  
-  | * add file1  6ed6c1ca90cb15fe4edf8d133f0e2e44562aa77d
+  |  \ 
+  |   * add file1  6ed6c1ca90cb15fe4edf8d133f0e2e44562aa77d
   | * Change-Id: 1235  (origin/@changes/master/josh@example.com/1235) 96da92a9021ee186e1e9dd82305ddebfd1153ed5
   |/  
   * Change-Id: 1234  (origin/@changes/master/josh@example.com/1234, origin/@base/master/josh@example.com/1235) 43d6fcc9e7a81452d7343c78c0102f76027717fb
