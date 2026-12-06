@@ -12,13 +12,13 @@
     "cache_hits": {
       "counts": {
         "Rust": 585,
-        "Assembler": 115,
-        "C/C++": 258
+        "C/C++": 258,
+        "Assembler": 115
       },
       "adv_counts": {
         "assemblerToPreprocess [gcc]": 115,
-        "c [gcc]": 258,
-        "rust": 585
+        "rust": 585,
+        "c [gcc]": 258
       }
     },
     "cache_misses": {
@@ -36,8 +36,8 @@
       "nanos": 0
     },
     "cache_read_hit_duration": {
-      "secs": 52,
-      "nanos": 29691896
+      "secs": 122,
+      "nanos": 169845977
     },
     "compilations": 0,
     "compiler_write_duration": {
@@ -46,12 +46,12 @@
     },
     "compile_fails": 4,
     "not_cached": {
-      "-o": 3,
+      "missing emit": 1,
       "incremental": 17,
-      "-E": 1,
       "crate-type": 152,
       "-": 4,
-      "missing emit": 1,
+      "-o": 3,
+      "-E": 1,
       "missing input": 7
     },
     "dist_compiles": {},
