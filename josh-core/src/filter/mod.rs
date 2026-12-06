@@ -1793,7 +1793,7 @@ fn pre_process_tree(
     {
         blob = c;
     }
-    let blob = &format!("{}{}\n", &blob, pretty(parsed, 0));
+    let blob = &format!("{}{}\n", blob, pretty(parsed, 0));
 
     let tree = tree::insert_oid(
         odb,
