@@ -32,8 +32,8 @@
       "nanos": 0
     },
     "cache_read_hit_duration": {
-      "secs": 10,
-      "nanos": 522761713
+      "secs": 19,
+      "nanos": 448628656
     },
     "compilations": 0,
     "compiler_write_duration": {
@@ -44,9 +44,9 @@
     "not_cached": {
       "crate-type": 18,
       "missing input": 2,
+      "-": 1,
       "-o": 3,
       "incremental": 1,
-      "-": 1,
       "missing emit": 1
     },
     "dist_compiles": {},
