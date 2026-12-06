@@ -51,7 +51,7 @@ fn pretty2(op: &Op, indent: usize, compose: bool) -> String {
         format!(
             ":{}[{}{}{}]",
             n,
-            &i,
+            i,
             joined,
             &format!("\n{}", " ".repeat(ind2 - 4))
         )

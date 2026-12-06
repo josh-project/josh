@@ -30,7 +30,7 @@ where
 {
     Ok(match parse_req(method, content_type, query, body).await {
         Ok(req) => execute_request_sync(root_node, context, req).await,
-        Err(resp) => resp,
+        Err(resp) => *resp,
     })
 }
 
@@ -54,7 +54,7 @@ where
 {
     Ok(match parse_req(method, content_type, query, body).await {
         Ok(req) => execute_request(root_node, context, req).await,
-        Err(resp) => resp,
+        Err(resp) => *resp,
     })
 }
 
@@ -63,7 +63,7 @@ pub async fn parse_req<S: ScalarValue>(
     content_type: Option<axum_extra::headers::Mime>,
     query: Option<String>,
     body: String,
-) -> Result<GraphQLBatchRequest<S>, Response> {
+) -> Result<GraphQLBatchRequest<S>, Box<Response>> {
     match method {
         Method::GET => parse_get_req(query),
         Method::POST => {
@@ -74,12 +74,12 @@ pub async fn parse_req<S: ScalarValue>(
             match content_type {
                 Some((mime::APPLICATION, "json")) => parse_post_json_req(body).await,
                 Some((mime::APPLICATION, "graphql")) => parse_post_graphql_req(body).await,
-                _ => return Err(StatusCode::BAD_REQUEST.into_response()),
+                _ => return Err(Box::new(StatusCode::BAD_REQUEST.into_response())),
             }
         }
-        _ => return Err(StatusCode::METHOD_NOT_ALLOWED.into_response()),
+        _ => return Err(Box::new(StatusCode::METHOD_NOT_ALLOWED.into_response())),
     }
-    .map_err(render_error)
+    .map_err(|error| Box::new(render_error(error)))
 }
 
 fn parse_get_req<S: ScalarValue>(
@@ -196,12 +196,9 @@ where
                 if variables.is_some() {
                     return Err(invalid_err("variables"));
                 }
-                match serde_json::from_str::<InputValue<S>>(&value)
-                    .map_err(GraphQLRequestError::Variables)
-                {
-                    Ok(parsed_variables) => variables = Some(parsed_variables),
-                    Err(e) => return Err(e),
-                }
+                let parsed_variables = serde_json::from_str::<InputValue<S>>(&value)
+                    .map_err(GraphQLRequestError::Variables)?;
+                variables = Some(parsed_variables);
             }
             _ => continue,
         }
