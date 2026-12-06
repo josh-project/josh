@@ -975,7 +975,7 @@ fn format_marker(input: &str) -> anyhow::Result<String> {
     let value = serde_json::from_str::<serde_json::Value>(input)?;
     let line = serde_json::to_string(&value)?;
     let hash = josh_core::objects::hash_blob(line.as_bytes());
-    Ok(format!("{}:{}", &hash, &line))
+    Ok(format!("{}:{}", hash, &line))
 }
 
 struct RevMut {
