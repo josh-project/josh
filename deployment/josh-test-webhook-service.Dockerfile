@@ -3,7 +3,7 @@
 ARG ALPINE_VERSION=3.22
 
 # Update check: https://github.com/rust-lang/rust/tags
-ARG RUST_VERSION=1.95.0
+ARG RUST_VERSION=1.100.1
 
 FROM rust:${RUST_VERSION}-alpine${ALPINE_VERSION} AS build
 

@@ -13,7 +13,7 @@ sh check-sccache.sh
 
 mkdir -p /out/test-bins
 
-jq -r 'select(.executable != null) | .executable | select(contains("/debug/deps/"))' \
+jq -r 'select(.executable != null and .profile.test) | .executable' \
     /tmp/cargo.json \
     | while read -r bin; do
         cp "$bin" /out/test-bins/

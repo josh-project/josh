@@ -139,8 +139,8 @@ impl CompiledPattern {
     /// the last component is handled directly in the walk).
     pub fn closure(&self, mut state: u64) -> u64 {
         let k = self.components.len();
-        for p in 0..k.saturating_sub(1) {
-            if state & (1 << p) != 0 && matches!(self.components[p], PatternComponent::Star2) {
+        for (p, component) in self.components.iter().enumerate().take(k.saturating_sub(1)) {
+            if state & (1 << p) != 0 && matches!(component, PatternComponent::Star2) {
                 state |= 1 << (p + 1);
             }
         }

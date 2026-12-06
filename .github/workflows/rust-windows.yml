@@ -46,7 +46,7 @@ jobs:
     - name: Install Rust toolchain
       uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772 # stable
       with:
-        toolchain: "1.95.0"
+        toolchain: "1.100.1"
     # josh compose (and with it the sccache-proxy sidecar the Linux jobs use)
     # needs podman and does not run on Windows, so point a plain sccache at the
     # same R2 bucket instead. Version pinned as in images/rust-dev/Dockerfile.

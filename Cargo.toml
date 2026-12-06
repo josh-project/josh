@@ -137,8 +137,6 @@ josh-github-keyring = { path = "forges/josh-github-keyring", version = "26.12.4"
 josh-gerrit-changes = { path = "forges/josh-gerrit-changes", version = "26.12.4" }
 josh-test-changes = { path = "forges/josh-test-changes", version = "26.12.4" }
 
-josh-cq-test-components = { path = "cq/josh-cq-test-components", version = "26.12.4" }
-
 # Deployment
 josh-test-webhook-service = { path = "deployment/josh-test-webhook-service", version = "26.12.4" }
 josh-test-webhook-client = { path = "deployment/josh-test-webhook-client", version = "26.12.4" }
@@ -191,10 +189,6 @@ features = ["unstable-dynamic"]
 [workspace.dependencies.axum]
 version = "^0.8"
 features = ["macros"]
-
-[workspace.dependencies.tower]
-version = "0.5"
-features = ["util"]
 
 [workspace.dependencies.url]
 version = "^2"

@@ -528,7 +528,7 @@ impl GithubSyncCtx<'_> {
                 if pr.title.is_empty() {
                     String::new()
                 } else {
-                    format!(" ({})", &pr.title)
+                    format!(" ({})", pr.title)
                 }
             );
             let mut message = pr.title.clone();

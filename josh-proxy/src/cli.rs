@@ -40,7 +40,7 @@ pub struct Args {
         default_value = "0",
         help = "Duration between forced cache refresh"
     )]
-    #[arg(long, short)]
+    #[arg(long)]
     pub cache_duration: u64,
     #[arg(long, help = "Filter to be prefixed to all queries of this instance")]
     pub filter_prefix: Option<String>,
