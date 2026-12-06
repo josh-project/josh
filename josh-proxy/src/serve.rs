@@ -48,6 +48,7 @@ pub fn git_list_capabilities(
     let service_name = direction.service_name();
 
     // Invoke git http-backend for info/refs with temporary config
+    let _reader_pin = josh_memodb::registry::pin_reader(repo_path.join("objects"));
     let output = Command::new("git")
         .arg("-c")
         .arg("http.receivepack=true")

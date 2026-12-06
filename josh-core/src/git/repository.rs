@@ -317,6 +317,9 @@ impl GitCommand {
         // Does not flush any in-memory ODB; callers with a transaction in scope must use
         // `Transaction::spawn_git` instead so the spawned `git` can see in-flight objects.
         let cwd = normalize_repo_path(&self.repo_path);
+        let _reader_pin = gix::open(&self.repo_path)
+            .ok()
+            .and_then(|repo| josh_memodb::registry::pin_reader(repo.objects.store().path()));
 
         let mut command = std::process::Command::new("git");
         command.current_dir(cwd).args(&self.args);
@@ -518,9 +521,8 @@ mod tests {
         let tree = empty_tree(&repo);
         let commit_id = commit(&repo, tree, &[], "test");
 
-        let objects_dir = repo.path().join("objects");
-        let store = josh_memodb::MemOdb::new(None, objects_dir.clone());
-        let odb = josh_memodb::Odb::at(store, &objects_dir).unwrap();
+        let store = josh_memodb::MemOdb::new(None, repo.objects.store());
+        let odb = josh_memodb::Odb::new(store, repo.objects.store());
         assert_eq!(super::read_tree_id(&odb, commit_id).unwrap(), tree);
     }
 
