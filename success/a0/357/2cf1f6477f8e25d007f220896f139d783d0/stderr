@@ -26,13 +26,13 @@
 + export GIT_COMMITTER_DATE
 + export 'EMPTY_TREE=4b825dc642cb6eb9a060e54bf8d69288fbee4904'
 + mktemp
-+ CONFIG_FILE=/tmp/tmp.MHWCjFtOgn
++ CONFIG_FILE=/tmp/tmp.5HRvxelUkL
 + trap 'rm ${CONFIG_FILE}' EXIT
-+ export 'GIT_CONFIG_GLOBAL=/tmp/tmp.MHWCjFtOgn'
++ export 'GIT_CONFIG_GLOBAL=/tmp/tmp.5HRvxelUkL'
 + git config --global init.defaultBranch master
 + export 'RUST_BACKTRACE=1'
-+ find tests -name '*.t'
-+ sort
++ + sortfind
+ tests -name '*.t'
 + TESTS='tests/experimental/blob_replace.t
 tests/experimental/downstack_filter.t
 tests/experimental/indexer.t
@@ -56,4 +56,4 @@ tests/experimental/treeblob.t' ]
 + scrut test --cram-compat tests/experimental/starlark_subfilter.t
 + scrut test --cram-compat tests/experimental/treeblob.t
 + exit 0
-+ rm /tmp/tmp.MHWCjFtOgn
++ rm /tmp/tmp.5HRvxelUkL
