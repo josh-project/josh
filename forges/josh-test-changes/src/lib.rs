@@ -45,11 +45,8 @@ pub struct TestForgeState {
 pub struct BranchAdmission {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub required_checks: BTreeMap<String, ()>,
-    /// Required approving reviews, as a decimal string. `AdmissionData`
-    /// stores its u32 as a little-endian blob, which renders as raw bytes in
-    /// tree dumps; this tree is meant to be asserted on in tests, so
-    /// readability wins over sharing the binary encoding. "0" (or empty)
-    /// means the evaluation floor of one maintainer approval applies.
+    /// Required approving reviews, as a decimal string. "0" (or empty) means
+    /// the evaluation floor of one maintainer approval applies.
     #[serde(default)]
     pub required_approvals: String,
 }
