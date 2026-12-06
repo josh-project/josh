@@ -140,14 +140,13 @@ impl StackedRef {
             (false, rest)
         } else if let Some(rest) = name.strip_prefix("@base/") {
             (true, rest)
-        } else if let Some(rest) = name.strip_prefix("@heads/") {
+        } else {
+            let rest = name.strip_prefix("@heads/")?;
             let (target, author, trailing) = split_target_author(rest)?;
             if !trailing.is_empty() {
                 return None;
             }
             return Some(StackedRef::StackHead { target, author });
-        } else {
-            return None;
         };
 
         let (target, author, change_id) = split_target_author(rest)?;

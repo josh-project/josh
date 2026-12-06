@@ -1915,10 +1915,7 @@ mod tests {
     fn distinct_trigrams_basics() {
         assert!(distinct_trigrams("").is_empty());
         assert!(distinct_trigrams("ab").is_empty());
-        assert_eq!(
-            distinct_trigrams("abc"),
-            BTreeSet::from([[b'a', b'b', b'c']])
-        );
+        assert_eq!(distinct_trigrams("abc"), BTreeSet::from([*b"abc"]));
         // Repeated windows collapse.
         assert_eq!(distinct_trigrams("aaaa"), BTreeSet::from([[b'a'; 3]]));
         // Windows are per character, and every non-ASCII character is one glyph: "aéb" is a

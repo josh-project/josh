@@ -645,7 +645,7 @@ async fn filter_to_namespace(
 
         let transaction = service.open_mirror(Some(&format!(
             "refs/josh/upstream/{}/",
-            &josh_core::to_ns(&repo)
+            josh_core::to_ns(&repo)
         )))?;
 
         let head_symref_target = match &head_ref {
@@ -1437,7 +1437,7 @@ async fn handle_graphql(
 
     let parsed = match crate::graphql::parse_req(method, content_type, query, body).await {
         Ok(r) => r,
-        Err(resp) => return Ok(resp),
+        Err(resp) => return Ok(*resp),
     };
 
     let transaction_mirror = serv.open_mirror(Some(&format!(

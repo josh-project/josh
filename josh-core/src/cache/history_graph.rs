@@ -313,8 +313,8 @@ fn read_roots_blob(
         ));
     }
     let mut out = Vec::with_capacity(content.len() / 20);
-    for chunk in content.chunks_exact(20) {
-        out.push(gix_hash::ObjectId::try_from(chunk)?);
+    for chunk in content.as_chunks::<20>().0 {
+        out.push(gix_hash::ObjectId::from_bytes_or_panic(chunk));
     }
     Ok(out)
 }
