@@ -20,8 +20,8 @@
         "Rust": 528
       },
       "adv_counts": {
-        "rust": 528,
         "c [gcc]": 257,
+        "rust": 528,
         "assemblerToPreprocess [gcc]": 115
       }
     },
@@ -40,8 +40,8 @@
       "nanos": 0
     },
     "cache_read_hit_duration": {
-      "secs": 83,
-      "nanos": 212101400
+      "secs": 122,
+      "nanos": 457254089
     },
     "compilations": 0,
     "compiler_write_duration": {
@@ -50,12 +50,12 @@
     },
     "compile_fails": 4,
     "not_cached": {
-      "-o": 3,
+      "missing input": 4,
       "missing emit": 1,
       "incremental": 94,
       "crate-type": 107,
-      "-": 4,
-      "missing input": 4
+      "-o": 3,
+      "-": 4
     },
     "dist_compiles": {},
     "dist_errors": 0
