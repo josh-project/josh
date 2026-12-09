@@ -1,7 +1,7 @@
 class Josh < Formula
   desc "Git projections & sync tooling for monorepos"
   homepage "https://github.com/josh-project/josh"
-  version "26.08.28"
+  version "26.12.04"
   license "MIT"
 
   # Prebuilt darwin binary attached to the GitHub release by rust-macos.yml.
@@ -10,7 +10,7 @@ class Josh < Formula
   if OS.mac? && Hardware::CPU.arm?
     url "https://github.com/josh-project/josh/releases/download/r#{version}/josh-#{version}-aarch64-apple-darwin",
         using: :nounzip
-    sha256 "e8d0904222e2c129e13e4ca45616bb0f9dae43f3f8d7d7a0e051607c0f33f0e6"
+    sha256 "60c18d667f886509b7897186b98d49d0b445cd540798e95c58ba053215f610c0"
   end
 
   livecheck do
