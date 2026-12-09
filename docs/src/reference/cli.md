@@ -170,8 +170,9 @@ Fetch and integrate changes from a remote (stacked changes workflow). Like `git 
 The fetch uses `git fetch --porcelain` (requires git >= 2.41) and prints a curated
 summary instead of git's per-ref noise: one line per updated branch, plus a change
 count for stacked-changes refs (`@changes/…`). A republished change only counts as
-updated when its content actually changed — compared via `git patch-id --stable` —
-so restacking without edits does not inflate the count.
+updated when its content actually changed — compared via a patch-id of its diff,
+modelled on `git patch-id --stable` — so restacking without edits does not inflate
+the count.
 
 Integration is rebase-style and linear-only:
 

@@ -53,54 +53,16 @@ fn short_oid(oid: gix_hash::ObjectId) -> String {
     oid.to_string()[..7].to_string()
 }
 
-/// Compute git's stable patch-id for a commit's diff against its first parent.
+/// Compute a stable patch-id for a commit's diff against its first parent.
 /// Used as an opportunistic content hash: a change that was merely restacked
 /// (rebased without content edits) keeps its patch-id even though the commit
 /// and tree oids all change.
 fn patch_id(
     transaction: &josh_core::cache::Transaction,
     oid: gix_hash::ObjectId,
-) -> anyhow::Result<String> {
-    let output = transaction
-        .git_command(
-            &[
-                "diff-tree",
-                "-p",
-                "--root",
-                "--no-commit-id",
-                &oid.to_string(),
-            ],
-            &[],
-        )?
-        .with_stdout(std::process::Stdio::piped())
-        .spawn()?;
-    let diff = String::from_utf8(output.stdout).context("invalid git diff-tree output")?;
-
-    let mut child = std::process::Command::new("git")
-        .args(["patch-id", "--stable"])
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .spawn()
-        .context("failed to spawn git patch-id")?;
-
-    use std::io::Write;
-    child
-        .stdin
-        .take()
-        .expect("stdin was piped")
-        .write_all(diff.as_bytes())?;
-
-    let output = child.wait_with_output()?;
-    if !output.status.success() {
-        anyhow::bail!("git patch-id failed for commit {}", oid);
-    }
-
-    let text = String::from_utf8(output.stdout).context("invalid git patch-id output")?;
-    Ok(text
-        .split_whitespace()
-        .next()
-        .unwrap_or_default()
-        .to_string())
+) -> anyhow::Result<Option<gix_hash::ObjectId>> {
+    let files = crate::content_diff::file_changes(transaction, oid)?;
+    josh_gix_ext::patch_id::stable(&files)
 }
 
 /// Decide whether a change ref update represents a content change, comparing

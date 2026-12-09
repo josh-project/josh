@@ -3415,6 +3415,7 @@ dependencies = [
  "josh-github-changes",
  "josh-github-graphql",
  "josh-github-keyring",
+ "josh-gix-ext",
  "josh-graphql",
  "josh-search",
  "josh-templates",
