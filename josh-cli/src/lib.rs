@@ -1,6 +1,7 @@
 pub mod commands;
 pub mod completion;
 pub mod config;
+pub mod content_diff;
 pub mod forge;
 pub mod porcelain;
 pub mod remote_ops;

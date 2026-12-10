@@ -4435,6 +4435,7 @@ dependencies = [
  "chrono",
  "clap",
  "dioxus",
+ "gix",
  "gix-hash",
  "josh-changes",
  "josh-core",

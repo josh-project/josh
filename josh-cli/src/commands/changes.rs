@@ -2,7 +2,7 @@ use std::collections::HashSet;
 
 use anyhow::anyhow;
 
-use crate::commands::scope::ScopeArgs;
+use crate::{commands::scope::ScopeArgs, content_diff};
 
 /// Arguments for `josh changes list`.
 #[derive(Debug, clap::Parser)]
@@ -237,7 +237,7 @@ pub fn handle_show(
     println!("Subject:   {}", subject);
 
     println!();
-    let files = josh_core::git::file_stats(transaction, change.commit())?;
+    let files = content_diff::file_stats(transaction, change.commit())?;
     let total_adds: usize = files.iter().map(|f| f.adds).sum();
     let total_dels: usize = files.iter().map(|f| f.dels).sum();
     println!(

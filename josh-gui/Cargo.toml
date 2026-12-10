@@ -20,6 +20,7 @@ josh-changes = { path = "../josh-changes" }
 josh-core = { path = "../josh-core" }
 josh-github-changes = { path = "../forges/josh-github-changes" }
 gix-hash = { version = "^0.26", features = ["sha1"] }
+gix = { version = "0.86.0", default-features = false, features = ["sha1", "blob-diff"] }
 tokio = { version = "1", features = ["time", "rt-multi-thread"] }
 
 # Same as the root workspace: use the vendored glob fork, which keeps the

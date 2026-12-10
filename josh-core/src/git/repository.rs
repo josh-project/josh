@@ -1,4 +1,5 @@
 use anyhow::{Context, anyhow};
+pub use gix::diff::tree::recorder::Change as EntryChange;
 use josh_gix_ext::peel_to_commit;
 use std::io::IsTerminal;
 use std::path::PathBuf;
@@ -431,6 +432,69 @@ pub fn read_tree_id(
     Ok(gix_object::CommitRefIter::from_bytes(&bytes, gix_hash::Kind::Sha1).tree_id()?)
 }
 
+/// List entries the commit changed: files, symlinks, submodules.
+/// Paths are relative to the repository root, directories are omitted, order is unspecified.
+pub fn changed_entries(
+    transaction: &crate::cache::Transaction,
+    commit_oid: gix_hash::ObjectId,
+) -> anyhow::Result<Vec<EntryChange>> {
+    let odb = transaction.odb();
+
+    // The tree iterators borrow these buffers until the diff walk is finished.
+    let mut old_tree_bytes = Vec::new();
+    let mut new_tree_bytes = Vec::new();
+
+    let Some((old_tree_oid, new_tree_oid)) = trees_for_commit_diff(odb, commit_oid)? else {
+        // Match git diff-tree's default behavior of skipping merge commits.
+        return Ok(Vec::new());
+    };
+
+    let old_tree = gix_object::FindExt::find_tree_iter(odb, &old_tree_oid, &mut old_tree_bytes)?;
+    let new_tree = gix_object::FindExt::find_tree_iter(odb, &new_tree_oid, &mut new_tree_bytes)?;
+
+    // Collect changed paths, modes, and object IDs for the per-file content diffs.
+    // The default recorder retains full paths relative to the root trees.
+    let mut recorder = gix::diff::tree::Recorder::default();
+    gix::diff::tree(
+        old_tree,
+        new_tree,
+        gix::diff::tree::State::default(),
+        odb,
+        &mut recorder,
+    )?;
+
+    let changes = recorder
+        .records
+        .into_iter()
+        .filter(|change| {
+            // gix recorder also records the trees containing changed blobs, which we don't need.
+            let (EntryChange::Addition { entry_mode, .. }
+            | EntryChange::Deletion { entry_mode, .. }
+            | EntryChange::Modification { entry_mode, .. }) = change;
+            !entry_mode.is_tree()
+        })
+        .collect();
+
+    Ok(changes)
+}
+
+fn trees_for_commit_diff(
+    odb: &josh_memodb::Odb,
+    commit_oid: gix_hash::ObjectId,
+) -> anyhow::Result<Option<(gix_hash::ObjectId, gix_hash::ObjectId)>> {
+    let parents = read_parent_ids(odb, commit_oid)?;
+
+    let old_tree_oid = match parents.as_slice() {
+        [] => gix_hash::ObjectId::empty_tree(commit_oid.kind()),
+        [parent] => read_tree_id(odb, *parent)?,
+        _ => return Ok(None),
+    };
+
+    let new_tree_oid = read_tree_id(odb, commit_oid)?;
+
+    Ok(Some((old_tree_oid, new_tree_oid)))
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum HeadRef {
     ExplicitHead,
@@ -475,9 +539,9 @@ impl FromStr for HeadRef {
 
 #[cfg(test)]
 mod tests {
-    use crate::git::test_support::{open_transaction, test_repo};
+    use josh_test_support::fixtures::{commit, empty_tree, test_repo, tree_with_file};
 
-    use super::super::test_support::{commit, empty_tree, tree_with_file};
+    use crate::git::test_support::open_transaction;
 
     #[test]
     fn resolve_fetch_head_returns_fetched_commit() {
@@ -573,5 +637,143 @@ mod tests {
             "checkout must not overwrite a conflicting local edit"
         );
         assert_eq!(std::fs::read(&path).unwrap(), b"local\n");
+    }
+
+    mod changed_entries {
+        use gix_object::tree::EntryKind;
+        use josh_test_support::fixtures::{
+            commit, empty_tree, test_repo, tree_with_file, tree_with_files,
+        };
+
+        use crate::git::{EntryChange, changed_entries, test_support::open_transaction};
+
+        fn name_status(entries: &[EntryChange]) -> Vec<String> {
+            let mut lines: Vec<String> = entries
+                .iter()
+                .map(|entry| match entry {
+                    EntryChange::Addition { path, .. } => format!("A {path}"),
+                    EntryChange::Deletion { path, .. } => format!("D {path}"),
+                    EntryChange::Modification { path, .. } => format!("M {path}"),
+                })
+                .collect();
+            lines.sort();
+            lines
+        }
+
+        #[test]
+        fn added_deleted_and_modified_files_are_reported() {
+            let (_dir, repo) = test_repo();
+            let old_tree = tree_with_files(
+                &repo,
+                &[
+                    ("to-be-removed", b"file will be removed\n"),
+                    ("changed", b"old content\n"),
+                ],
+            );
+            let parent = commit(&repo, old_tree, &[], "parent");
+            let new_tree = tree_with_files(
+                &repo,
+                &[
+                    ("changed", b"new content\n"),
+                    ("added", b"file was added\n"),
+                ],
+            );
+            let commit = commit(&repo, new_tree, &[parent], "commit");
+            let transaction = open_transaction(&repo);
+
+            let changed_entries = changed_entries(&transaction, commit).unwrap();
+
+            assert_eq!(
+                name_status(&changed_entries),
+                vec!["A added", "D to-be-removed", "M changed"]
+            );
+        }
+
+        #[test]
+        fn merge_commit_has_no_entries() {
+            let (_dir, repo) = test_repo();
+            let root_tree = tree_with_file(&repo, b"original content\n");
+            let root = commit(&repo, root_tree, &[], "root");
+            let left_tree = tree_with_file(&repo, b"left branch content\n");
+            let left = commit(&repo, left_tree, &[root], "left");
+            let right_tree = tree_with_file(&repo, b"right branch content\n");
+            let right = commit(&repo, right_tree, &[root], "right");
+            let merge_tree = tree_with_file(&repo, b"merged content\n");
+            let merge_commit = commit(&repo, merge_tree, &[left, right], "merge");
+
+            let transaction = open_transaction(&repo);
+            let changed_entries = changed_entries(&transaction, merge_commit);
+
+            assert!(changed_entries.unwrap().is_empty());
+        }
+
+        #[test]
+        fn directory_entries_are_omitted() {
+            let (_dir, repo) = test_repo();
+            let old_tree = tree_with_files(&repo, &[("src/file.txt", b"old content\n")]);
+            let parent = commit(&repo, old_tree, &[], "parent");
+            let new_tree = tree_with_files(&repo, &[("src/file.txt", b"new content\n")]);
+            let commit = commit(&repo, new_tree, &[parent], "commit");
+
+            let transaction = open_transaction(&repo);
+            let changed_entries = changed_entries(&transaction, commit);
+
+            assert_eq!(
+                name_status(&changed_entries.unwrap()),
+                vec!["M src/file.txt"] // Only the file itself is present.
+            );
+        }
+
+        #[test]
+        fn root_commit_reports_its_files_as_added() {
+            let (_dir, repo) = test_repo();
+            let new_tree = tree_with_file(&repo, b"first line\nsecond line\n");
+            let root_commit = commit(&repo, new_tree, &[], "commit");
+
+            let transaction = open_transaction(&repo);
+            let changed_entries = changed_entries(&transaction, root_commit).unwrap();
+
+            assert_eq!(name_status(&changed_entries), vec!["A file"]);
+        }
+
+        #[test]
+        fn mode_only_change_is_reported_as_modified() {
+            let (_dir, repo) = test_repo();
+            let blob = josh_gix_ext::write_blob(&repo.objects, b"#!/bin/sh\n").unwrap();
+            let tree_with_mode = |kind: EntryKind| {
+                let mut builder = repo.edit_tree(empty_tree(&repo)).unwrap();
+                builder.upsert("script.sh", kind, blob).unwrap();
+                builder.write().unwrap().detach()
+            };
+            let parent = commit(&repo, tree_with_mode(EntryKind::Blob), &[], "parent");
+            let commit = commit(
+                &repo,
+                tree_with_mode(EntryKind::BlobExecutable),
+                &[parent],
+                "commit",
+            );
+
+            let transaction = open_transaction(&repo);
+            let changed_entries = changed_entries(&transaction, commit).unwrap();
+
+            assert_eq!(name_status(&changed_entries), vec!["M script.sh"]);
+        }
+
+        #[test]
+        fn missing_commit_tree_returns_an_error() {
+            let (_dir, repo) = test_repo();
+            let missing_tree =
+                gix_hash::ObjectId::from_hex(b"1111111111111111111111111111111111111111").unwrap();
+            let broken_commit = commit(
+                &repo,
+                missing_tree,
+                &[],
+                "commit referencing a missing tree",
+            );
+            let transaction = open_transaction(&repo);
+
+            changed_entries(&transaction, broken_commit)
+                .expect_err("a commit referencing a missing tree must return an error");
+        }
     }
 }
