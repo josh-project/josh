@@ -1,4 +1,5 @@
 mod common;
+mod content_diff;
 mod detail;
 mod diff;
 mod list;

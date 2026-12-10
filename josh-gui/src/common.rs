@@ -145,27 +145,6 @@ pub fn breadcrumb(
     }
 }
 
-pub fn parse_hunk_header(header: &str) -> (usize, usize) {
-    let mut parts = header.split_whitespace();
-    let old_part = parts.nth(1).unwrap_or("");
-    let new_part = parts.next().unwrap_or("");
-    let old_start = old_part
-        .trim_start_matches('-')
-        .split(',')
-        .next()
-        .unwrap_or("1")
-        .parse()
-        .unwrap_or(1);
-    let new_start = new_part
-        .trim_start_matches('+')
-        .split(',')
-        .next()
-        .unwrap_or("1")
-        .parse()
-        .unwrap_or(1);
-    (old_start, new_start)
-}
-
 #[derive(Clone)]
 pub struct FlatComment {
     pub comment: josh_changes::Comment,
