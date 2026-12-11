@@ -1,12 +1,11 @@
 use dioxus::prelude::*;
-use std::str::FromStr;
 
 use crate::Page;
-use crate::common::{FlatComment, parse_hunk_header, render_comment_card};
+use crate::common::{FlatComment, render_comment_card};
 use crate::detail::{self, DetailData, FileStat};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
-enum DiffLineKind {
+pub(crate) enum DiffLineKind {
     Context,
     Add,
     Del,
@@ -14,13 +13,13 @@ enum DiffLineKind {
 }
 
 #[derive(Clone)]
-struct DiffLine {
-    kind: DiffLineKind,
-    text: String,
-    old_ln: Option<usize>,
-    new_ln: Option<usize>,
+pub(crate) struct DiffLine {
+    pub(crate) kind: DiffLineKind,
+    pub(crate) text: String,
+    pub(crate) old_ln: Option<usize>,
+    pub(crate) new_ln: Option<usize>,
     #[allow(dead_code)]
-    line_number: usize,
+    pub(crate) line_number: usize,
 }
 
 enum DiffItem {
@@ -46,60 +45,6 @@ fn selected_file_line(items: &[DiffItem], sel: Option<usize>) -> Option<u32> {
         }
     }
     None
-}
-
-fn load_file_diff(sha: &str, path: &str, context_lines: u32) -> anyhow::Result<Vec<DiffLine>> {
-    let transaction = crate::common::open_transaction()?;
-    let oid = gix_hash::ObjectId::from_str(sha)?;
-    let patch =
-        josh_core::git::file_patch(&transaction, oid, std::path::Path::new(path), context_lines)?;
-    let mut lines = Vec::with_capacity(patch.len());
-    let mut old_ln = 0;
-    let mut new_ln = 0;
-
-    for (index, line) in patch.into_iter().enumerate() {
-        if line.origin == '@' {
-            (old_ln, new_ln) = parse_hunk_header(&line.content);
-            lines.push(DiffLine {
-                kind: DiffLineKind::Hunk,
-                text: line.content,
-                old_ln: None,
-                new_ln: None,
-                line_number: index + 1,
-            });
-            continue;
-        }
-
-        let (kind, old, new) = match line.origin {
-            '+' => {
-                let current = new_ln;
-                new_ln += 1;
-                (DiffLineKind::Add, None, Some(current))
-            }
-            '-' => {
-                let current = old_ln;
-                old_ln += 1;
-                (DiffLineKind::Del, Some(current), None)
-            }
-            ' ' => {
-                let old = old_ln;
-                let new = new_ln;
-                old_ln += 1;
-                new_ln += 1;
-                (DiffLineKind::Context, Some(old), Some(new))
-            }
-            _ => (DiffLineKind::Context, None, None),
-        };
-        lines.push(DiffLine {
-            kind,
-            text: line.content,
-            old_ln: old,
-            new_ln: new,
-            line_number: index + 1,
-        });
-    }
-
-    Ok(lines)
 }
 
 fn build_diff_with_comments(
@@ -235,7 +180,7 @@ pub fn FileDiffView(
     } else {
         *context_lines.read()
     };
-    let all_lines = load_file_diff(&sha, &path, ctx);
+    let all_lines = crate::content_diff::file_diff(&sha, &path, ctx);
     let mut scroll_offset = use_signal(|| 0usize);
     let mut selected_line = use_signal(|| None::<usize>);
     let mut commenting = use_signal(|| false);

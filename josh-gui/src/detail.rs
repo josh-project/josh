@@ -5,6 +5,7 @@ use crate::Page;
 use crate::common::{
     render_threads, review_decision_display, review_decision_label, vote_state_display,
 };
+use crate::content_diff::file_stats;
 
 #[derive(Clone)]
 pub struct FileStat {
@@ -304,14 +305,7 @@ pub fn load_detail(sha: &str, scope: &josh_changes::ChangesRef) -> anyhow::Resul
         .unwrap_or_default();
     let (change_id, series) = josh_changes::parse_change_meta(msg);
 
-    let files = josh_core::git::file_stats(&transaction, oid)?
-        .into_iter()
-        .map(|stat| FileStat {
-            path: stat.path,
-            adds: stat.adds,
-            dels: stat.dels,
-        })
-        .collect();
+    let files = file_stats(&transaction, oid)?;
 
     let mut change = josh_changes::Change::new(&transaction, oid)?;
 

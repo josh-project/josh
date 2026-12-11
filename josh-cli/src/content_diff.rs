@@ -1,0 +1,253 @@
+use gix::diff::blob;
+use gix::objs::tree::EntryKind;
+use josh_core::git::EntryChange;
+use josh_core::memodb::Odb;
+
+/// A per-file line-count summary for a commit diff.
+#[derive(Debug, PartialEq, Eq)]
+pub struct FileStat {
+    pub path: String,
+    pub adds: usize,
+    pub dels: usize,
+}
+
+/// Compare `commit_oid` with its first parent and count changed lines per path.
+pub fn file_stats(
+    transaction: &josh_core::cache::Transaction,
+    commit_oid: gix_hash::ObjectId,
+) -> anyhow::Result<Vec<FileStat>> {
+    let entries = josh_core::git::changed_entries(transaction, commit_oid)?;
+
+    let mut stats = entries
+        .iter()
+        .map(|entry| file_stat_of(entry, transaction.odb()))
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    stats.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(stats)
+}
+
+fn file_stat_of(change: &EntryChange, odb: &Odb) -> anyhow::Result<FileStat> {
+    let (path, old_entry, new_entry) = match change {
+        EntryChange::Addition {
+            path,
+            entry_mode,
+            oid,
+            ..
+        } => (path, None, Some((entry_mode, oid))),
+        EntryChange::Deletion {
+            path,
+            entry_mode,
+            oid,
+            ..
+        } => (path, Some((entry_mode, oid)), None),
+        EntryChange::Modification {
+            path,
+            previous_entry_mode,
+            previous_oid,
+            entry_mode,
+            oid,
+            ..
+        } => (
+            path,
+            Some((previous_entry_mode, previous_oid)),
+            Some((entry_mode, oid)),
+        ),
+    };
+
+    let old_content = old_entry
+        .map(|(mode, oid)| read_diff_content(odb, mode, *oid))
+        .transpose()?;
+    let new_content = new_entry
+        .map(|(mode, oid)| read_diff_content(odb, mode, *oid))
+        .transpose()?;
+
+    let old_bytes = old_content.as_deref().unwrap_or(&[]);
+    let new_bytes = new_content.as_deref().unwrap_or(&[]);
+
+    let (adds, dels) = if is_binary_blob(old_bytes) || is_binary_blob(new_bytes) {
+        (0, 0)
+    } else {
+        let input = blob::InternedInput::new(old_bytes, new_bytes);
+        let diff = blob::Diff::compute(gix::diff::blob::Algorithm::Myers, &input);
+        (
+            diff.count_additions() as usize,
+            diff.count_removals() as usize,
+        )
+    };
+
+    Ok(FileStat {
+        path: path.to_string(),
+        adds,
+        dels,
+    })
+}
+
+fn read_diff_content(
+    odb: &Odb,
+    mode: &gix::objs::tree::EntryMode,
+    oid: gix_hash::ObjectId,
+) -> anyhow::Result<Vec<u8>> {
+    match mode.kind() {
+        EntryKind::Blob | EntryKind::BlobExecutable | EntryKind::Link => {
+            let (kind, bytes) = odb.read(oid)?;
+            anyhow::ensure!(kind == gix::objs::Kind::Blob, "expected blob {oid}");
+            Ok(bytes.to_vec())
+        }
+        EntryKind::Commit => Ok(format!("Subproject commit {oid}\n").into_bytes()),
+        EntryKind::Tree => {
+            unreachable!("directory records were filtered out")
+        }
+    }
+}
+
+fn is_binary_blob(bytes: &[u8]) -> bool {
+    const CHECK_LEN: usize = 8000; // Same limit as git's FIRST_FEW_BYTES.
+    bytes[..bytes.len().min(CHECK_LEN)].contains(&0)
+}
+
+#[cfg(test)]
+mod tests {
+
+    use super::{FileStat, file_stats};
+    use josh_core::cache;
+    use josh_test_support::fixtures::{commit, test_repo, tree_with_files};
+
+    pub fn open_transaction(repo: &gix::Repository) -> cache::Transaction {
+        let cache = std::sync::Arc::new(cache::CacheStack::new());
+        cache::TransactionContext::new(repo.path(), cache)
+            .open()
+            .unwrap()
+    }
+
+    macro_rules! file_stat {
+        ($path:expr, adds: $adds:expr, dels: $dels:expr) => {
+            FileStat {
+                path: ($path).into(),
+                adds: $adds,
+                dels: $dels,
+            }
+        };
+    }
+
+    #[test]
+    fn added_deleted_and_modified_files_have_expected_line_counts() {
+        let (_dir, repo) = test_repo();
+        let old_tree = tree_with_files(
+            &repo,
+            &[
+                ("to-be-removed", b"file will be removed\n"),
+                ("changed", b"old content\n"),
+            ],
+        );
+        let parent = commit(&repo, old_tree, &[], "parent");
+        let new_tree = tree_with_files(
+            &repo,
+            &[
+                ("changed", b"new content\n"),
+                ("added", b"file was added\n"),
+            ],
+        );
+        let commit = commit(&repo, new_tree, &[parent], "commit");
+
+        let transaction = open_transaction(&repo);
+        let file_stats = file_stats(&transaction, commit);
+
+        assert_eq!(
+            file_stats.unwrap(),
+            vec![
+                file_stat!("added", adds: 1, dels: 0),
+                file_stat!("changed", adds: 1, dels: 1),
+                file_stat!("to-be-removed", adds: 0, dels: 1),
+            ]
+        );
+    }
+
+    #[test]
+    fn changed_files_are_sorted_by_path() {
+        let (_dir, repo) = test_repo();
+        let old_tree = tree_with_files(
+            &repo,
+            &[
+                ("z.txt", b"old content\n"),
+                ("a/file.txt", b"old content\n"),
+            ],
+        );
+        let parent = commit(&repo, old_tree, &[], "parent");
+        let new_tree = tree_with_files(
+            &repo,
+            &[
+                ("z.txt", b"new content\n"),
+                ("a/file.txt", b"new content\n"),
+            ],
+        );
+        let commit = commit(&repo, new_tree, &[parent], "commit");
+
+        let transaction = open_transaction(&repo);
+        let file_stats = file_stats(&transaction, commit);
+
+        assert_eq!(
+            file_stats.unwrap(),
+            vec![
+                file_stat!("a/file.txt", adds: 1, dels: 1),
+                file_stat!("z.txt", adds: 1, dels: 1)
+            ]
+        );
+    }
+
+    #[test]
+    fn binary_changes_are_listed_with_zero_line_counts() {
+        let (_dir, repo) = test_repo();
+        let old_tree = tree_with_files(
+            &repo,
+            &[
+                ("to-be-binaried", b"text will turn to binary\n"),
+                ("changed-binary", b"old binary data\0"),
+                ("to-be-texted", b"binary will turn to text\0"),
+            ],
+        );
+        let parent = commit(&repo, old_tree, &[], "parent");
+        let new_tree = tree_with_files(
+            &repo,
+            &[
+                ("to-be-binaried", b"text is now binary\0"),
+                ("changed-binary", b"new binary data\0"),
+                ("to-be-texted", b"binary is now text\n"),
+            ],
+        );
+        let commit = commit(&repo, new_tree, &[parent], "commit");
+        let transaction = open_transaction(&repo);
+        let file_stats = file_stats(&transaction, commit);
+
+        assert_eq!(
+            file_stats.unwrap(),
+            vec![
+                file_stat!("changed-binary", adds: 0, dels: 0),
+                file_stat!("to-be-binaried", adds: 0, dels: 0),
+                file_stat!("to-be-texted", adds: 0, dels: 0),
+            ]
+        );
+    }
+
+    #[test]
+    fn missing_file_blob_returns_an_error() {
+        let (_dir, repo) = test_repo();
+        let missing_blob =
+            gix_hash::ObjectId::from_hex(b"1111111111111111111111111111111111111111").unwrap();
+        let tree = gix::objs::Write::write(
+            &repo.objects,
+            &gix::objs::Tree {
+                entries: vec![gix::objs::tree::Entry {
+                    mode: gix::objs::tree::EntryKind::Blob.into(),
+                    filename: "file.txt".into(),
+                    oid: missing_blob,
+                }],
+            },
+        )
+        .unwrap();
+        let broken_commit = commit(&repo, tree, &[], "commit referencing a missing blob");
+        let transaction = open_transaction(&repo);
+
+        file_stats(&transaction, broken_commit)
+            .expect_err("a commit referencing a missing blob must return an error");
+    }
+}

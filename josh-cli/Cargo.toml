@@ -52,6 +52,7 @@ josh-templates.workspace = true
 [dev-dependencies]
 gix-actor.workspace = true
 tempfile.workspace = true
+josh-test-support = { path = "../devtools/josh-test-support" }
 
 [features]
 codesign = []

@@ -3419,6 +3419,7 @@ dependencies = [
  "josh-search",
  "josh-templates",
  "josh-test-changes",
+ "josh-test-support",
  "josh-view",
  "juniper",
  "log",

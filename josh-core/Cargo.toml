@@ -66,7 +66,7 @@ smallvec = "1.15.2"
 anyhow.workspace = true
 chrono.workspace = true
 tempfile.workspace = true
-gix = { workspace = true, features = ["blob-diff"] }
+gix.workspace = true
 gix-actor.workspace = true
 gix-object.workspace = true
 gix-config.workspace = true
