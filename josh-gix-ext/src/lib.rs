@@ -30,6 +30,7 @@ pub fn oid_fanout_path(oid: gix_hash::ObjectId) -> std::path::PathBuf {
 
 pub mod graph;
 pub mod merge;
+pub mod patch_id;
 pub mod revwalk;
 
 pub use graph::{is_descendant_of, merge_base, merge_base_octopus};

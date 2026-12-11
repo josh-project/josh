@@ -48,10 +48,12 @@ josh-gerrit-changes.workspace = true
 josh-test-changes.workspace = true
 josh-graphql.workspace = true
 josh-templates.workspace = true
+josh-gix-ext.workspace = true
 
 [dev-dependencies]
 gix-actor.workspace = true
 tempfile.workspace = true
+josh-test-support = { path = "../devtools/josh-test-support" }
 
 [features]
 codesign = []
