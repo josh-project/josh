@@ -9,15 +9,15 @@
    Compiling axum-cgi v26.12.4 (/worktree/axum-cgi)
    Compiling josh-starlark v26.12.4 (/worktree/josh-starlark)
    Compiling josh-rpc v26.12.4 (/worktree/josh-rpc)
-   Compiling josh-core v26.12.4 (/worktree/josh-core)
    Compiling josh-github-keyring v26.12.4 (/worktree/forges/josh-github-keyring)
    Compiling josh-test-support v0.1.0 (/worktree/devtools/josh-test-support)
+   Compiling josh-core v26.12.4 (/worktree/josh-core)
    Compiling josh-ssh-shell v26.12.4 (/worktree/josh-ssh-shell)
    Compiling josh-cq-test-components v26.12.4 (/worktree/cq/josh-cq-test-components)
    Compiling josh-view v26.12.4 (/worktree/josh-view)
    Compiling josh-changes v26.12.4 (/worktree/josh-changes)
-   Compiling josh-compose-graph v26.12.4 (/worktree/josh-compose-graph)
    Compiling josh-github-webhooks v26.12.4 (/worktree/forges/josh-github-webhooks)
+   Compiling josh-compose-graph v26.12.4 (/worktree/josh-compose-graph)
    Compiling josh-compose-backend v26.12.4 (/worktree/josh-compose-backend)
    Compiling josh-graphql v26.12.4 (/worktree/josh-graphql)
    Compiling josh-gerrit-changes v26.12.4 (/worktree/forges/josh-gerrit-changes)
@@ -34,4 +34,4 @@
    Compiling josh-cli v26.12.4 (/worktree/josh-cli)
    Compiling josh-cq v26.12.4 (/worktree/cq/josh-cq)
    Compiling axum-cgi-server v26.12.4 (/worktree/axum-cgi-server)
-    Finished `test` profile [unoptimized + debuginfo] target(s) in 3m 34s
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 3m 05s
