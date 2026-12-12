@@ -23,12 +23,12 @@
    Compiling josh-gerrit-changes v26.12.4 (/worktree/forges/josh-gerrit-changes)
    Compiling josh-test-webhook-service v26.12.4 (/worktree/deployment/josh-test-webhook-service)
    Compiling josh-github-graphql v26.12.4 (/worktree/forges/josh-github-graphql)
-   Compiling josh-compose v26.12.4 (/worktree/josh-compose)
    Compiling josh-github-changes v26.12.4 (/worktree/forges/josh-github-changes)
+   Compiling josh-compose v26.12.4 (/worktree/josh-compose)
    Compiling josh-compose-docker v26.12.4 (/worktree/josh-compose-docker)
+   Compiling josh-templates v26.12.4 (/worktree/josh-templates)
    Compiling josh-compose-podman v26.12.4 (/worktree/josh-compose-podman)
    Compiling josh-test-changes v26.12.4 (/worktree/forges/josh-test-changes)
-   Compiling josh-templates v26.12.4 (/worktree/josh-templates)
    Compiling josh-test-webhook-client v26.12.4 (/worktree/deployment/josh-test-webhook-client)
    Compiling josh-proxy v26.12.4 (/worktree/josh-proxy)
    Compiling josh-cli v26.12.4 (/worktree/josh-cli)
@@ -89,4 +89,4 @@ warning: unused dependency `josh-gix-ext`
 help: consider removing the dependency on `josh-gix-ext`
 help: to still use for development builds, move to `dev-dependencies`
 warning: `josh-search` (manifest) generated 2 warnings
-    Finished `test` profile [unoptimized + debuginfo] target(s) in 3m 02s
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 3m 21s
