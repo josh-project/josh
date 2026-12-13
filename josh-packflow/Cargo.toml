@@ -25,3 +25,7 @@ log.workspace = true
 
 [dev-dependencies]
 gix.workspace = true
+
+[[bench]]
+name = "pack_compaction"
+harness = false
