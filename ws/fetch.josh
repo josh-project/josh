@@ -21,6 +21,7 @@ worktree = :[
         ::**/build.rs
         ::**/benches/
         ::josh-core/benches/
+        ::josh-packflow/benches/
         ::josh-search/benches/
     ]:replace("(?s).+":"")
 ]
