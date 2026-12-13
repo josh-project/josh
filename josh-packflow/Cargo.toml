@@ -1,0 +1,27 @@
+[package]
+name = "josh-packflow"
+version = "26.12.4"
+repository = "https://github.com/josh-project/josh"
+authors = ["Josh Project authors <contact@josh-project.dev>"]
+license-file = "../LICENSE"
+description = "Overlay pack compaction and packfile writing for josh"
+keywords = ["git", "odb", "pack"]
+readme = "../README.md"
+edition = "2024"
+
+[dependencies]
+anyhow.workspace = true
+gix-features = { workspace = true, features = ["parallel"] }
+gix-hash.workspace = true
+gix-object.workspace = true
+gix-odb.workspace = true
+gix-pack.workspace = true
+gix-zlib.workspace = true
+parking_lot.workspace = true
+tempfile.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+log.workspace = true
+
+[dev-dependencies]
+gix.workspace = true

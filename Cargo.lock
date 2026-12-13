@@ -3835,6 +3835,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "josh-packflow"
+version = "26.12.4"
+dependencies = [
+ "anyhow",
+ "gix",
+ "gix-features",
+ "gix-hash",
+ "gix-object",
+ "gix-odb",
+ "gix-pack",
+ "gix-zlib",
+ "log",
+ "parking_lot 0.12.5",
+ "tempfile",
+]
+
+[[package]]
 name = "josh-proxy"
 version = "26.12.4"
 dependencies = [

@@ -5,6 +5,7 @@ members = [
     "axum-cgi-server",
     "josh-core",
     "josh-memodb",
+    "josh-packflow",
     "josh-cli",
     "josh-filter",
     "josh-view",
@@ -116,6 +117,7 @@ josh-git-serde = { path = "josh-git-serde", version = "26.12.4" }
 josh-changes = { path = "josh-changes", version = "26.12.4" }
 josh-core = { path = "josh-core", version = "26.12.4" }
 josh-memodb = { path = "josh-memodb", version = "26.12.4" }
+josh-packflow = { path = "josh-packflow", version = "26.12.4" }
 josh-compose = { path = "josh-compose", version = "26.12.4" }
 josh-compose-backend = { path = "josh-compose-backend", version = "26.12.4" }
 josh-compose-graph = { path = "josh-compose-graph", version = "26.12.4" }
@@ -212,6 +214,7 @@ josh-git-serde = { path = "josh-git-serde" }
 josh-changes = { path = "josh-changes" }
 josh-core = { path = "josh-core" }
 josh-memodb = { path = "josh-memodb" }
+josh-packflow = { path = "josh-packflow" }
 josh-compose = { path = "josh-compose" }
 josh-compose-backend = { path = "josh-compose-backend" }
 josh-compose-graph = { path = "josh-compose-graph" }
