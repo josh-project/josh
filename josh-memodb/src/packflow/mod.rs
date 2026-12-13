@@ -43,6 +43,14 @@ pub struct CompactionOutcome {
     pub reclaimed: Vec<PackId>,
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct PackflowStats {
+    pub logical_packs: usize,
+    pub retired_packs: usize,
+    pub compaction_attempts: u64,
+    pub compaction_failures: u64,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PackState {
     Live,
@@ -64,14 +72,16 @@ struct State {
     active_compaction: Option<u64>,
     next_job: u64,
     generation: u64,
-    revision: u64,
     readers: BTreeMap<u64, usize>,
+    compaction_attempts: u64,
+    compaction_failures: u64,
     startup_error: Option<String>,
 }
 
 pub(crate) struct PackRegistry {
     objects_dir: PathBuf,
     state: Mutex<State>,
+    pack_installed_hook: Mutex<Option<crate::PackInstalledHook>>,
     #[cfg(test)]
     test: TestState,
 }
@@ -89,6 +99,7 @@ impl PackRegistry {
                 startup_error,
                 ..State::default()
             }),
+            pack_installed_hook: Mutex::new(None),
             #[cfg(test)]
             test: TestState::default(),
         })
@@ -99,6 +110,17 @@ impl PackRegistry {
             Err(anyhow!("pack registry reconciliation failed: {error}"))
         } else {
             Ok(())
+        }
+    }
+
+    pub(crate) fn set_pack_installed_hook(&self, hook: Option<crate::PackInstalledHook>) {
+        *self.pack_installed_hook.lock() = hook;
+    }
+
+    pub(crate) fn notify_maintenance(&self) {
+        let hook = self.pack_installed_hook.lock().clone();
+        if let Some(hook) = hook {
+            hook.notify();
         }
     }
 
@@ -139,12 +161,34 @@ impl PackRegistry {
                 );
             }
         }
-        state.revision = state.revision.wrapping_add(1);
         Ok(())
     }
 
     pub(crate) fn generation(&self) -> u64 {
         self.state.lock().generation
+    }
+
+    pub(crate) fn stats(&self) -> PackflowStats {
+        let state = self.state.lock();
+        PackflowStats {
+            logical_packs: state
+                .packs
+                .values()
+                .filter(|record| matches!(record.state, PackState::Live | PackState::Claimed(_)))
+                .count(),
+            retired_packs: state
+                .packs
+                .values()
+                .filter(|record| {
+                    matches!(
+                        record.state,
+                        PackState::Retired(_) | PackState::Reclaiming(_)
+                    )
+                })
+                .count(),
+            compaction_attempts: state.compaction_attempts,
+            compaction_failures: state.compaction_failures,
+        }
     }
 
     pub(crate) fn pin(self: &Arc<Self>) -> ReaderPin {
@@ -161,14 +205,32 @@ impl PackRegistry {
     }
 
     fn release_pin(&self, generation: u64) {
-        let mut state = self.state.lock();
-        let count = state
-            .readers
-            .get_mut(&generation)
-            .expect("reader generation must be pinned");
-        *count -= 1;
-        if *count == 0 {
-            state.readers.remove(&generation);
+        let reclaimable = {
+            let mut state = self.state.lock();
+            let count = state
+                .readers
+                .get_mut(&generation)
+                .expect("reader generation must be pinned");
+            *count -= 1;
+            if *count == 0 {
+                state.readers.remove(&generation);
+                state.packs.values().any(|record| {
+                    if let PackState::Retired(retired_generation) = record.state {
+                        generation < retired_generation
+                            && !state
+                                .readers
+                                .keys()
+                                .any(|reader| *reader < retired_generation)
+                    } else {
+                        false
+                    }
+                })
+            } else {
+                false
+            }
+        };
+        if reclaimable {
+            self.notify_maintenance();
         }
     }
 
@@ -189,6 +251,7 @@ impl PackRegistry {
             .iter()
             .map(|record| record.descriptor.id)
             .collect();
+        self.state.lock().compaction_attempts += 1;
         let result = self.compact_job(&job, stores, options);
         match result {
             Ok(output) => {
@@ -201,6 +264,7 @@ impl PackRegistry {
             }
             Err(error) => {
                 self.release_claim(job.id);
+                self.state.lock().compaction_failures += 1;
                 Err(error)
             }
         }
@@ -251,6 +315,34 @@ impl PackRegistry {
             selected.clear();
         }
         if selected.len() < 2 {
+            let mut candidates: Vec<_> = state
+                .packs
+                .values()
+                .filter(|record| record.state == PackState::Live)
+                .cloned()
+                .collect();
+            candidates.sort_by_key(|record| {
+                (
+                    record.generation,
+                    record.descriptor.bytes,
+                    record.descriptor.id,
+                )
+            });
+            let mut bytes = 0u64;
+            let mut objects = 0u64;
+            for record in candidates {
+                if selected.len() == options.max_inputs
+                    || bytes.saturating_add(record.descriptor.bytes) > options.max_input_bytes
+                    || objects.saturating_add(record.descriptor.objects) > options.max_input_objects
+                {
+                    continue;
+                }
+                bytes += record.descriptor.bytes;
+                objects += record.descriptor.objects;
+                selected.push(record);
+            }
+        }
+        if selected.len() < 2 {
             return Ok(None);
         }
 
@@ -294,61 +386,44 @@ impl PackRegistry {
         #[cfg(test)]
         self.after_output_installed();
 
-        for _ in 0..MAX_MIDX_PUBLICATION_ATTEMPTS {
-            #[cfg(test)]
-            self.fail(FailurePoint::BeforeMidx)?;
-            let (revision, index_paths) = self.midx_snapshot(job, &output.id)?;
-            write_midx(&self.objects_dir, &index_paths)?;
-            let installed_revision = {
-                let state = self.state.lock();
-                Self::check_startup(&state)?;
-                state.revision
-            };
-            if installed_revision != revision {
-                continue;
-            }
+        #[cfg(test)]
+        self.fail(FailurePoint::BeforeMidx)?;
+        let index_paths = self.midx_snapshot(job, &output.id)?;
+        write_midx(&self.objects_dir, &index_paths)?;
 
-            #[cfg(test)]
-            self.fail(FailurePoint::BeforeRefresh)?;
-            verify_visible(stores, &objects, output.id)?;
-            let mut state = self.state.lock();
-            if state.revision != revision {
-                drop(state);
-                continue;
-            }
-            Self::verify_claims(&state, job, &output.id)?;
-            let retired_generation = state.generation.wrapping_add(1);
-            for input in &job.inputs {
-                state
-                    .packs
-                    .get_mut(&input.descriptor.id)
-                    .expect("claimed input")
-                    .state = PackState::Retired(retired_generation);
-            }
-            state.generation = retired_generation;
-            state.revision = state.revision.wrapping_add(1);
-            state.active_compaction = None;
-            return Ok(output);
+        #[cfg(test)]
+        self.fail(FailurePoint::BeforeRefresh)?;
+        verify_visible(stores, &objects, output.id)?;
+        let mut state = self.state.lock();
+        Self::check_startup(&state)?;
+        Self::verify_claims(&state, job, &output.id)?;
+        let retired_generation = state.generation.wrapping_add(1);
+        for input in &job.inputs {
+            state
+                .packs
+                .get_mut(&input.descriptor.id)
+                .expect("claimed input")
+                .state = PackState::Retired(retired_generation);
         }
-        Err(anyhow!(
-            "compaction could not publish a stable MIDX after {MAX_MIDX_PUBLICATION_ATTEMPTS} attempts"
-        ))
+        state.generation = retired_generation;
+        state.active_compaction = None;
+        Ok(output)
     }
 
-    fn midx_snapshot(
-        &self,
-        job: &CompactionJob,
-        output: &PackId,
-    ) -> anyhow::Result<(u64, Vec<PathBuf>)> {
-        let state = self.state.lock();
-        Self::verify_claims(&state, job, output)?;
-        let paths = state
-            .packs
-            .values()
-            .filter(|record| record.state == PackState::Live)
-            .map(|record| record.descriptor.index_path.clone())
-            .collect();
-        Ok((state.revision, paths))
+    fn midx_snapshot(&self, job: &CompactionJob, output: &PackId) -> anyhow::Result<Vec<PathBuf>> {
+        let paths = {
+            let state = self.state.lock();
+            Self::verify_claims(&state, job, output)?;
+            state
+                .packs
+                .values()
+                .filter(|record| record.state == PackState::Live)
+                .map(|record| record.descriptor.index_path.clone())
+                .collect()
+        };
+        #[cfg(test)]
+        self.after_midx_snapshot();
+        Ok(paths)
     }
 
     fn verify_claims(state: &State, job: &CompactionJob, output: &PackId) -> anyhow::Result<()> {
@@ -396,7 +471,6 @@ impl PackRegistry {
         if state.active_compaction == Some(job) {
             state.active_compaction = None;
         }
-        state.revision = state.revision.wrapping_add(1);
     }
 
     pub(crate) fn reclaim_retired(&self) -> anyhow::Result<Vec<PackId>> {
@@ -455,7 +529,6 @@ impl PackRegistry {
                 .is_some_and(|record| record.state == PackState::Reclaiming(retired_generation))
             {
                 state.packs.remove(&descriptor.id);
-                state.revision = state.revision.wrapping_add(1);
                 reclaimed.push(descriptor.id);
             }
         }
@@ -509,6 +582,8 @@ enum FailurePoint {
 struct TestState {
     failure: Mutex<Option<FailurePoint>>,
     after_output: Mutex<Option<Arc<(Mutex<bool>, parking_lot::Condvar)>>>,
+    after_midx: Mutex<Option<Arc<(Mutex<bool>, parking_lot::Condvar)>>>,
+    midx_snapshots: Mutex<usize>,
 }
 
 #[cfg(test)]
@@ -535,6 +610,26 @@ impl PackRegistry {
 
     fn after_output_installed(&self) {
         let pause = self.test.after_output.lock().take();
+        if let Some(pause) = pause {
+            let (entered, condition) = &*pause;
+            let mut entered = entered.lock();
+            *entered = true;
+            condition.notify_all();
+            while *entered {
+                condition.wait(&mut entered);
+            }
+        }
+    }
+
+    fn pause_after_midx_snapshot(&self) -> Arc<(Mutex<bool>, parking_lot::Condvar)> {
+        let pause = Arc::new((Mutex::new(false), parking_lot::Condvar::new()));
+        *self.test.after_midx.lock() = Some(pause.clone());
+        pause
+    }
+
+    fn after_midx_snapshot(&self) {
+        *self.test.midx_snapshots.lock() += 1;
+        let pause = self.test.after_midx.lock().take();
         if let Some(pause) = pause {
             let (entered, condition) = &*pause;
             let mut entered = entered.lock();

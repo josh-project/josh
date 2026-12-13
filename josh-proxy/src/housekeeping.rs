@@ -1,17 +1,87 @@
 use crate::shell;
+use backon::BackoffBuilder;
 use josh_core::cache::{CacheStack, TransactionContext};
 use josh_core::housekeeping;
+use josh_memodb::{CompactionOptions, PackInstalledHook};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
-const OVERLAY_PACK_GC_THRESHOLD: usize = (josh_core::cache::GIX_PACK_SLOTS as usize)
-    .div_ceil(10)
-    .next_multiple_of(100);
-const PERIODIC_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
-const GC_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+const PERIODIC_INTERVAL: Duration = Duration::from_secs(60);
+const GC_INTERVAL: Duration = Duration::from_secs(60 * 60);
+const COMPACTION_RETRY_MAX: Duration = Duration::from_secs(60);
+
+#[derive(Clone, Debug)]
+pub struct PackflowConfig {
+    pub soft_packs: usize,
+    pub compaction: CompactionOptions,
+    pub retry_base: Duration,
+}
+
+impl Default for PackflowConfig {
+    fn default() -> Self {
+        Self {
+            soft_packs: 32,
+            compaction: CompactionOptions::default(),
+            retry_base: Duration::from_secs(1),
+        }
+    }
+}
+
+impl PackflowConfig {
+    fn validate(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.soft_packs >= 2,
+            "packflow soft limit must be at least 2"
+        );
+        anyhow::ensure!(
+            self.compaction.max_inputs >= 2,
+            "packflow must compact at least two inputs"
+        );
+        anyhow::ensure!(
+            !self.retry_base.is_zero(),
+            "packflow retry base must be positive"
+        );
+        Ok(())
+    }
+}
+
+struct CompactionBackoff {
+    config: PackflowConfig,
+    delays: backon::ExponentialBackoff,
+}
+
+impl CompactionBackoff {
+    fn new(config: PackflowConfig) -> Self {
+        Self::with_jitter_seed(config, None)
+    }
+
+    fn with_jitter_seed(config: PackflowConfig, seed: Option<u64>) -> Self {
+        let mut builder = backon::ExponentialBuilder::default()
+            .with_min_delay(config.retry_base)
+            .with_max_delay(COMPACTION_RETRY_MAX)
+            .without_max_times()
+            .with_jitter();
+        if let Some(seed) = seed {
+            builder = builder.with_jitter_seed(seed);
+        }
+        let delays = builder.build();
+        Self { config, delays }
+    }
+
+    fn next_delay(&mut self) -> Duration {
+        self.delays.next().expect("unbounded compaction backoff")
+    }
+
+    fn reset(&mut self) {
+        *self = Self::new(self.config.clone());
+    }
+}
 
 #[derive(Debug)]
 pub enum Request {
-    RepackIfNeeded,
+    Notification,
     Shutdown(tokio::sync::oneshot::Sender<()>),
 }
 
@@ -19,15 +89,17 @@ pub enum Request {
 enum Operation {
     PeriodicMaintenance,
     PeriodicGc,
-    RepackIfNeeded,
 }
 
 pub struct Actor {
     repo_path: PathBuf,
     gc: bool,
     background: bool,
-    cache: std::sync::Arc<CacheStack>,
+    cache: Arc<CacheStack>,
+    overlay: Arc<josh_memodb::MemOdb>,
     receiver: tokio::sync::mpsc::Receiver<Request>,
+    config: PackflowConfig,
+    legacy_maintenance: bool,
 }
 
 impl Actor {
@@ -35,17 +107,54 @@ impl Actor {
         repo_path: PathBuf,
         gc: bool,
         background: bool,
+        config: PackflowConfig,
+    ) -> anyhow::Result<(Self, tokio::sync::mpsc::Sender<Request>)> {
+        config.validate()?;
+        let options = gix::open::Options::isolated().object_store_slots(
+            gix::odb::store::init::Slots::Given(josh_core::cache::GIX_PACK_SLOTS),
+        );
+        let overlay = gix::ThreadSafeRepository::open_opts(repo_path.join("overlay"), options)?;
+        let overlay = josh_memodb::registry::shared(None, overlay.objects.clone());
+        Ok(Self::with_store(repo_path, gc, background, overlay, config))
+    }
+
+    fn with_store(
+        repo_path: PathBuf,
+        gc: bool,
+        background: bool,
+        overlay: Arc<josh_memodb::MemOdb>,
+        config: PackflowConfig,
     ) -> (Self, tokio::sync::mpsc::Sender<Request>) {
         let (sender, receiver) = tokio::sync::mpsc::channel(1);
+        let shutdown = sender.clone();
+        let disconnected_logged = Arc::new(AtomicBool::new(false));
+        let logged = disconnected_logged.clone();
+        let overlay_path = repo_path.join("overlay");
+        overlay.set_pack_installed_hook(Some(PackInstalledHook::new(move || {
+            match sender.try_send(Request::Notification) {
+                Ok(()) | Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {}
+                Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                    if !logged.swap(true, Ordering::AcqRel) {
+                        tracing::warn!(
+                            repo = ?overlay_path,
+                            "packflow notification channel disconnected; maintenance is not running"
+                        );
+                    }
+                }
+            }
+        })));
         (
             Self {
                 repo_path,
                 gc,
                 background,
-                cache: std::sync::Arc::new(CacheStack::default()),
+                cache: Arc::new(CacheStack::default()),
+                overlay,
                 receiver,
+                config,
+                legacy_maintenance: true,
             },
-            sender,
+            shutdown,
         )
     }
 
@@ -54,19 +163,99 @@ impl Actor {
         maintenance.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut gc = tokio::time::interval(GC_INTERVAL);
         gc.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut notifications_open = true;
+        let mut packflow_task = None;
+        let mut reclaim_requested = false;
+        let mut retry_at = None;
+        let mut backoff = CompactionBackoff::new(self.config.clone());
 
         loop {
+            let stats = self.overlay.packflow_stats();
+            let should_compact = stats.logical_packs >= self.config.soft_packs;
+            if packflow_task.is_none()
+                && retry_at.is_none()
+                && (should_compact || (reclaim_requested && stats.retired_packs > 0))
+            {
+                reclaim_requested = false;
+                let overlay = self.overlay.clone();
+                let options = self.config.compaction;
+                packflow_task = Some(tokio::task::spawn_blocking(move || {
+                    if should_compact {
+                        (true, overlay.compact_with_options(options))
+                    } else {
+                        (
+                            false,
+                            overlay.reclaim_retired_packs().map(|reclaimed| {
+                                josh_memodb::CompactionOutcome {
+                                    inputs: Vec::new(),
+                                    output: None,
+                                    reclaimed,
+                                }
+                            }),
+                        )
+                    }
+                }));
+            }
+
             tokio::select! {
-                biased;
-                _ = maintenance.tick(), if self.background => {
+                result = async { packflow_task.as_mut().expect("packflow task is running").await }, if packflow_task.is_some() => {
+                    packflow_task = None;
+                    match result {
+                        Ok((_, Ok(outcome))) if !outcome.inputs.is_empty() => {
+                            tracing::info!(
+                                repo = ?self.repo_path,
+                                inputs = ?outcome.inputs,
+                                output = ?outcome.output,
+                                reclaimed = ?outcome.reclaimed,
+                                logical_packs = self.overlay.packflow_stats().logical_packs,
+                                "in_process_compaction"
+                            );
+                            backoff.reset();
+                        }
+                        Ok((_, Ok(outcome))) if !outcome.reclaimed.is_empty() => {
+                            tracing::info!(
+                                repo = ?self.repo_path,
+                                reclaimed = ?outcome.reclaimed,
+                                "in_process_reclamation"
+                            );
+                            backoff.reset();
+                        }
+                        Ok((compacted, Ok(_))) => {
+                            if compacted && self.overlay.packflow_stats().logical_packs >= self.config.soft_packs {
+                                let delay = backoff.next_delay();
+                                tracing::warn!(repo = ?self.repo_path, ?delay, "overlay compaction found no usable inputs; retrying later");
+                                retry_at = Some(tokio::time::Instant::now() + delay);
+                            } else {
+                                backoff.reset();
+                            }
+                        }
+                        Ok((_, Err(error))) => {
+                            reclaim_requested |= self.overlay.packflow_stats().retired_packs > 0;
+                            let delay = backoff.next_delay();
+                            tracing::error!(repo = ?self.repo_path, ?delay, "overlay compaction failed: {error:#}");
+                            retry_at = Some(tokio::time::Instant::now() + delay);
+                        }
+                        Err(error) => {
+                            reclaim_requested |= self.overlay.packflow_stats().retired_packs > 0;
+                            let delay = backoff.next_delay();
+                            tracing::error!(repo = ?self.repo_path, ?delay, "overlay compaction task failed: {error}");
+                            retry_at = Some(tokio::time::Instant::now() + delay);
+                        }
+                    }
+                }
+                _ = async { tokio::time::sleep_until(retry_at.expect("retry is scheduled")).await }, if retry_at.is_some() => {
+                    retry_at = None;
+                }
+                _ = maintenance.tick(), if self.background && self.legacy_maintenance => {
                     execute_periodic(
                         Operation::PeriodicMaintenance,
                         &mut maintenance,
                         &self.repo_path,
                         &self.cache,
                     ).await?;
+                    reclaim_requested = true;
                 }
-                _ = gc.tick(), if self.background && self.gc => {
+                _ = gc.tick(), if self.background && self.gc && self.legacy_maintenance => {
                     if let Err(error) = execute_periodic(
                         Operation::PeriodicGc,
                         &mut gc,
@@ -76,31 +265,16 @@ impl Actor {
                         tracing::error!("periodic repack failed: {error:#}");
                     }
                 }
-                request = self.receiver.recv() => {
+                request = self.receiver.recv(), if notifications_open && packflow_task.is_none() => {
                     match request {
-                        Some(Request::RepackIfNeeded) => {
-                            if let Err(error) = execute(
-                                Operation::RepackIfNeeded,
-                                &self.repo_path,
-                                &self.cache,
-                            ).await {
-                                tracing::error!("on-demand housekeeping failed: {error:#}");
-                            }
+                        Some(Request::Notification) => {
+                            reclaim_requested |= self.overlay.packflow_stats().retired_packs > 0;
                         }
                         Some(Request::Shutdown(reply)) => {
-                            // The final repack is not throttled, but still only repacks once
-                            // the pack count crosses the threshold.
-                            if let Err(error) = execute(
-                                Operation::RepackIfNeeded,
-                                &self.repo_path,
-                                &self.cache,
-                            ).await {
-                                tracing::error!("shutdown repack failed: {error:#}");
-                            }
                             let _ = reply.send(());
                             return Ok(());
                         }
-                        None => return Ok(()),
+                        None => notifications_open = false,
                     }
                 }
             }
@@ -111,14 +285,13 @@ impl Actor {
 async fn execute(
     operation: Operation,
     repo_path: &Path,
-    cache: &std::sync::Arc<CacheStack>,
+    cache: &Arc<CacheStack>,
 ) -> anyhow::Result<()> {
     let repo_path = repo_path.to_owned();
     let cache = cache.clone();
     tokio::task::spawn_blocking(move || match operation {
         Operation::PeriodicMaintenance => run_maintenance(&repo_path, cache),
-        Operation::PeriodicGc => run_repack(&repo_path, cache),
-        Operation::RepackIfNeeded => repack_if_needed(&repo_path, cache),
+        Operation::PeriodicGc => run_repack(&repo_path),
     })
     .await??;
     Ok(())
@@ -128,7 +301,7 @@ async fn execute_periodic(
     operation: Operation,
     timer: &mut tokio::time::Interval,
     repo_path: &Path,
-    cache: &std::sync::Arc<CacheStack>,
+    cache: &Arc<CacheStack>,
 ) -> anyhow::Result<()> {
     let result = execute(operation, repo_path, cache).await;
     timer.reset();
@@ -271,33 +444,6 @@ fn run_command_env(path: &Path, cmd: &[&str], env: &[(&str, &str)]) -> CommandRe
     }
 }
 
-fn repack_needed(object_count: &ParsedCommandResult<CountObjectsOutput>) -> bool {
-    matches!(
-        object_count,
-        ParsedCommandResult::Parsed { value } if value.packs >= OVERLAY_PACK_GC_THRESHOLD
-    )
-}
-
-#[tracing::instrument(name = "housekeeping_repack_if_needed", skip_all)]
-fn repack_if_needed(repo_path: &Path, cache: std::sync::Arc<CacheStack>) -> anyhow::Result<()> {
-    let mirror_objects = repo_path.join("mirror").join("objects").canonicalize()?;
-    let mirror_objects = mirror_objects.to_str().unwrap();
-    let overlay_git_env = [("GIT_ALTERNATE_OBJECT_DIRECTORIES", mirror_objects)];
-    let object_count: ParsedCommandResult<CountObjectsOutput> = run_command_env(
-        &repo_path.join("overlay"),
-        &["git", "count-objects", "-v"],
-        &overlay_git_env,
-    )
-    .into();
-    let repack_needed = repack_needed(&object_count);
-    trace_object_count!(object_count, "overlay");
-
-    if repack_needed {
-        run_repack(repo_path, cache)?;
-    }
-    Ok(())
-}
-
 #[tracing::instrument(name = "housekeeping_run", skip_all)]
 fn run_maintenance(
     repo_path: &std::path::Path,
@@ -340,8 +486,6 @@ fn run_maintenance(
     Ok(())
 }
 
-/// Whether the repository has any pack files. `git multi-pack-index write` fails on
-/// repositories without packs, so it is only run when this is the case.
 fn has_packs(repo_path: &Path) -> bool {
     let Ok(entries) = std::fs::read_dir(repo_path.join("objects").join("pack")) else {
         return false;
@@ -352,9 +496,8 @@ fn has_packs(repo_path: &Path) -> bool {
 }
 
 #[tracing::instrument(name = "housekeeping_repack", skip_all)]
-fn run_repack(repo_path: &Path, cache: std::sync::Arc<CacheStack>) -> anyhow::Result<()> {
+fn run_repack(repo_path: &Path) -> anyhow::Result<()> {
     let mirror_path = repo_path.join("mirror");
-    let overlay_path = repo_path.join("overlay");
 
     trace_command_result!(
         run_command(
@@ -366,7 +509,7 @@ fn run_repack(repo_path: &Path, cache: std::sync::Arc<CacheStack>) -> anyhow::Re
                 "--keep-unreachable",
                 "--pack-kept-objects",
                 "--no-write-bitmap-index",
-                "--threads=4",
+                "--threads=4"
             ]
         ),
         "mirror",
@@ -384,18 +527,6 @@ fn run_repack(repo_path: &Path, cache: std::sync::Arc<CacheStack>) -> anyhow::Re
         );
     }
 
-    let transaction_overlay = TransactionContext::new(&overlay_path, cache)
-        .with_mem_odb_limit(crate::MAX_MEM_PACK_SIZE)
-        .open()?;
-    let outcome = transaction_overlay.compact_mem_odb()?;
-    tracing::info!(
-        repo = "overlay",
-        inputs = ?outcome.inputs,
-        output = ?outcome.output,
-        reclaimed = ?outcome.reclaimed,
-        "in_process_compaction"
-    );
-
     let final_object_count: ParsedCommandResult<CountObjectsOutput> =
         run_command(&mirror_path, &["git", "count-objects", "-v"]).into();
 
@@ -408,46 +539,250 @@ fn run_repack(repo_path: &Path, cache: std::sync::Arc<CacheStack>) -> anyhow::Re
 mod tests {
     use indoc::indoc;
 
-    #[test]
-    fn overlay_repack_uses_in_process_compaction() {
-        let dir = tempfile::tempdir().unwrap();
-        let mirror = gix::init(dir.path().join("mirror")).unwrap();
-        let overlay = gix::init(dir.path().join("overlay")).unwrap();
-        let store = josh_memodb::registry::shared(None, overlay.objects.store());
-        let first = store.write(gix::object::Kind::Blob, b"overlay input one");
-        store.flush().unwrap();
-        let second = store.write(gix::object::Kind::Blob, b"overlay input two");
-        store.flush().unwrap();
+    struct Fixture {
+        _dir: tempfile::TempDir,
+        _mirror: gix::Repository,
+        repo: gix::Repository,
+        store: std::sync::Arc<josh_memodb::MemOdb>,
+        shutdown: Option<tokio::sync::mpsc::Sender<super::Request>>,
+    }
 
-        super::run_repack(
-            dir.path(),
-            std::sync::Arc::new(super::CacheStack::default()),
+    impl Fixture {
+        fn new(gc: bool, config: super::PackflowConfig) -> (Self, super::Actor) {
+            let dir = tempfile::tempdir().unwrap();
+            let mirror = gix::init(dir.path().join("mirror")).unwrap();
+            let repo = gix::init(dir.path().join("overlay")).unwrap();
+            let store = josh_memodb::registry::shared(None, repo.objects.store());
+            let (mut actor, shutdown) =
+                super::Actor::with_store(dir.path().to_owned(), gc, true, store.clone(), config);
+            actor.legacy_maintenance = false;
+            (
+                Self {
+                    _dir: dir,
+                    _mirror: mirror,
+                    repo,
+                    store,
+                    shutdown: Some(shutdown),
+                },
+                actor,
+            )
+        }
+
+        fn pack(&self, contents: &[u8]) -> gix_hash::ObjectId {
+            let oid = self.store.write(gix::object::Kind::Blob, contents);
+            self.store.flush().unwrap();
+            oid
+        }
+
+        async fn wait_for(
+            &self,
+            predicate: impl Fn(josh_memodb::PackflowStats) -> bool,
+        ) -> josh_memodb::PackflowStats {
+            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                loop {
+                    let stats = self.store.packflow_stats();
+                    if predicate(stats) {
+                        return stats;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap()
+        }
+    }
+
+    fn test_config() -> super::PackflowConfig {
+        super::PackflowConfig {
+            soft_packs: 3,
+            compaction: josh_memodb::CompactionOptions {
+                max_inputs: 3,
+                ..Default::default()
+            },
+            retry_base: std::time::Duration::from_millis(10),
+        }
+    }
+
+    #[test]
+    fn production_actor_store_has_capacity_beyond_default_soft_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        gix::init(dir.path().join("overlay")).unwrap();
+        let (_actor, _shutdown) = super::Actor::new(
+            dir.path().to_owned(),
+            false,
+            true,
+            super::PackflowConfig::default(),
         )
         .unwrap();
+        let options = gix::open::Options::isolated().object_store_slots(
+            gix::odb::store::init::Slots::Given(josh_core::cache::GIX_PACK_SLOTS),
+        );
+        let repo =
+            gix::ThreadSafeRepository::open_opts(dir.path().join("overlay"), options).unwrap();
+        let store = josh_memodb::registry::shared(None, repo.objects.clone());
 
-        let indices: Vec<_> = std::fs::read_dir(overlay.objects.store().path().join("pack"))
+        for index in 0..=super::PackflowConfig::default().soft_packs {
+            store.write(
+                gix::object::Kind::Blob,
+                format!("production store pack {index}").as_bytes(),
+            );
+            store.flush().unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn automatic_compaction_repeats_below_soft_limit_independent_of_gc() {
+        for gc in [false, true] {
+            let (fixture, actor) = Fixture::new(gc, test_config());
+            let objects: Vec<_> = (0..9)
+                .map(|index| fixture.pack(format!("gc {gc}, pack {index}").as_bytes()))
+                .collect();
+            assert_eq!(fixture.store.packflow_stats().logical_packs, 9);
+
+            let task = tokio::spawn(actor.run());
+            let stats = fixture.wait_for(|stats| stats.logical_packs < 3).await;
+            assert!(stats.compaction_attempts > 1, "only one job ran: {stats:?}");
+            for (index, oid) in objects.into_iter().enumerate() {
+                assert_eq!(
+                    fixture.repo.find_object(oid).unwrap().data,
+                    format!("gc {gc}, pack {index}").as_bytes()
+                );
+            }
+            task.abort();
+            let _ = task.await;
+        }
+    }
+
+    #[tokio::test]
+    async fn shutdown_waits_for_queued_compaction() {
+        let (mut fixture, actor) = Fixture::new(false, test_config());
+        for index in 0..3 {
+            fixture.pack(format!("shutdown pack {index}").as_bytes());
+        }
+        assert_eq!(fixture.store.packflow_stats().logical_packs, 3);
+
+        let task = tokio::spawn(actor.run());
+        let (reply, result) = tokio::sync::oneshot::channel();
+        fixture
+            .shutdown
+            .take()
             .unwrap()
-            .map(|entry| entry.unwrap().path())
-            .filter(|path| path.extension().is_some_and(|extension| extension == "idx"))
+            .send(super::Request::Shutdown(reply))
+            .await
+            .unwrap();
+        result.await.unwrap();
+        task.await.unwrap().unwrap();
+
+        assert!(fixture.store.packflow_stats().logical_packs < 3);
+    }
+
+    #[tokio::test]
+    async fn final_reader_pin_drop_wakes_reclamation_below_soft_limit() {
+        let (fixture, actor) = Fixture::new(false, test_config());
+        let objects: Vec<_> = (0..3)
+            .map(|index| fixture.pack(format!("pinned pack {index}").as_bytes()))
             .collect();
-        assert_eq!(indices.len(), 1);
-        assert!(
-            overlay
-                .objects
-                .store()
-                .path()
-                .join("pack/multi-pack-index")
-                .exists()
-        );
+        let pin = fixture.store.reader_pin();
+        let pack_dir = fixture.repo.objects.store().path().join("pack");
+        let physical_packs = || {
+            std::fs::read_dir(&pack_dir)
+                .unwrap()
+                .filter_map(Result::ok)
+                .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "pack"))
+                .count()
+        };
+        let task = tokio::spawn(actor.run());
+        fixture
+            .wait_for(|stats| stats.logical_packs < 3 && stats.retired_packs == 3)
+            .await;
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert_eq!(physical_packs(), 4);
+
+        drop(pin);
+
+        fixture.wait_for(|stats| stats.retired_packs == 0).await;
+        assert_eq!(physical_packs(), 1);
+        for (index, oid) in objects.into_iter().enumerate() {
+            assert_eq!(
+                fixture.repo.find_object(oid).unwrap().data,
+                format!("pinned pack {index}").as_bytes()
+            );
+        }
+        task.abort();
+        let _ = task.await;
+    }
+
+    #[test]
+    fn disconnected_actor_does_not_break_common_flush() {
+        let (fixture, actor) = Fixture::new(false, test_config());
+        drop(actor);
+        let oid = fixture.pack(b"flush after maintenance disconnect");
         assert_eq!(
-            overlay.find_object(first).unwrap().data,
-            b"overlay input one"
+            fixture.repo.find_object(oid).unwrap().data,
+            b"flush after maintenance disconnect"
         );
-        assert_eq!(
-            overlay.find_object(second).unwrap().data,
-            b"overlay input two"
-        );
-        drop(mirror);
+    }
+
+    #[tokio::test]
+    async fn failed_compaction_waits_for_backoff() {
+        let mut config = test_config();
+        config.soft_packs = 2;
+        config.retry_base = std::time::Duration::from_secs(5);
+        let (fixture, actor) = Fixture::new(false, config);
+        fixture.pack(b"first input");
+        fixture.pack(b"second input");
+        let options = gix::open::Options::isolated()
+            .object_store_slots(gix::odb::store::init::Slots::Given(1));
+        let constrained =
+            gix::ThreadSafeRepository::open_opts(fixture.repo.path(), options).unwrap();
+        josh_memodb::registry::shared(None, constrained.objects.clone());
+
+        let task = tokio::spawn(actor.run());
+        let failed = fixture
+            .wait_for(|stats| stats.compaction_failures == 1)
+            .await;
+        assert_eq!(failed.compaction_attempts, 1);
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert_eq!(fixture.store.packflow_stats().compaction_attempts, 1);
+        task.abort();
+        let _ = task.await;
+    }
+
+    #[test]
+    fn compaction_backoff_is_bounded_and_has_deterministic_jitter_for_tests() {
+        let mut config = test_config();
+        config.retry_base = std::time::Duration::from_millis(10);
+        let mut backoff = super::CompactionBackoff::with_jitter_seed(config, Some(7));
+        let first = backoff.next_delay();
+        let second = backoff.next_delay();
+        assert!((10..=20).contains(&first.as_millis()));
+        assert!((20..=40).contains(&second.as_millis()));
+        for _ in 0..20 {
+            assert!(backoff.next_delay() <= super::COMPACTION_RETRY_MAX * 2);
+        }
+    }
+
+    #[test]
+    fn packflow_config_rejects_unsatisfiable_soft_limit_and_zero_retry() {
+        let mut config = test_config();
+        config.soft_packs = 1;
+        assert!(config.validate().is_err());
+        config.soft_packs = 2;
+        config.retry_base = std::time::Duration::ZERO;
+        assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn mirror_repack_does_not_compete_with_continuous_overlay_compaction() {
+        let (fixture, actor) = Fixture::new(false, test_config());
+        drop(actor);
+        fixture.pack(b"overlay input one");
+        fixture.pack(b"overlay input two");
+
+        super::run_repack(fixture._dir.path()).unwrap();
+
+        assert_eq!(fixture.store.packflow_stats().logical_packs, 2);
+        assert_eq!(fixture.store.packflow_stats().compaction_attempts, 0);
     }
 
     #[test]
@@ -477,118 +812,5 @@ mod tests {
         };
 
         assert_eq!(result, Some(expected));
-    }
-
-    #[test]
-    fn test_repack_if_needed_threshold() {
-        assert_eq!(super::OVERLAY_PACK_GC_THRESHOLD, 500);
-        let mut value = super::CountObjectsOutput {
-            count: 0,
-            size: 0,
-            in_pack: 0,
-            packs: super::OVERLAY_PACK_GC_THRESHOLD - 1,
-            size_pack: 0,
-            prune_packable: 0,
-            garbage: 0,
-            size_garbage: 0,
-        };
-        let object_count = super::ParsedCommandResult::Parsed {
-            value: value.clone(),
-        };
-        assert!(!super::repack_needed(&object_count));
-
-        value.packs = super::OVERLAY_PACK_GC_THRESHOLD;
-        let object_count = super::ParsedCommandResult::Parsed { value };
-        assert!(super::repack_needed(&object_count));
-    }
-
-    #[tokio::test]
-    async fn actor_handles_full_and_closed_request_channels() {
-        let tmp = tempfile::tempdir().unwrap();
-        gix::init_bare(tmp.path().join("mirror")).unwrap();
-        gix::init_bare(tmp.path().join("overlay")).unwrap();
-        let (actor, request) = super::Actor::new(tmp.path().to_owned(), false, false);
-
-        // Fill the capacity-one channel; the second request is dropped because it is full.
-        request.try_send(super::Request::RepackIfNeeded).unwrap();
-        request
-            .try_send(super::Request::RepackIfNeeded)
-            .unwrap_err();
-
-        let task = tokio::spawn(actor.run());
-        // The shutdown request is delivered even though a request is still queued, and the
-        // actor terminates once it is handled. The empty repositories need no repack.
-        let (reply, result) = tokio::sync::oneshot::channel();
-        request.send(super::Request::Shutdown(reply)).await.unwrap();
-        result.await.unwrap();
-        task.await.unwrap().unwrap();
-
-        let (actor, request) = super::Actor::new(tmp.path().join("missing"), false, false);
-        drop(request);
-        actor.run().await.unwrap();
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn periodic_operations_follow_background_flag() {
-        let tmp = tempfile::tempdir().unwrap();
-        let (actor, request) = super::Actor::new(tmp.path().join("missing"), true, false);
-        let task = tokio::spawn(actor.run());
-
-        // Let far more than one interval elapse. A periodic operation would fail on the
-        // missing repository and terminate the actor with an error.
-        tokio::time::advance(super::GC_INTERVAL * 2).await;
-
-        // The actor is still alive to attempt the final repack. Its failure is logged, and
-        // shutdown is still acknowledged, proving no periodic operation ran before it.
-        let (reply, result) = tokio::sync::oneshot::channel();
-        request.send(super::Request::Shutdown(reply)).await.unwrap();
-        result.await.unwrap();
-        task.await.unwrap().unwrap();
-
-        let (actor, _request) = super::Actor::new(tmp.path().join("missing"), false, true);
-        // Periodic maintenance fails on the missing repository and terminates the actor,
-        // proving the periodic timers are active in background mode.
-        actor.run().await.unwrap_err();
-    }
-
-    fn init_repo_with_loose_blob(repo_path: &std::path::Path) {
-        let repo = gix::init_bare(repo_path).unwrap();
-        repo.write_blob(b"hello").unwrap();
-    }
-
-    #[test]
-    fn run_repack_packs_repositories() {
-        let tmp = tempfile::tempdir().unwrap();
-        let mirror = tmp.path().join("mirror");
-        let overlay = tmp.path().join("overlay");
-        init_repo_with_loose_blob(&mirror);
-        gix::init_bare(&overlay).unwrap();
-
-        super::run_repack(
-            tmp.path(),
-            std::sync::Arc::new(super::CacheStack::default()),
-        )
-        .unwrap();
-
-        assert!(super::has_packs(&mirror));
-        assert!(mirror.join("objects/pack/multi-pack-index").exists());
-        assert!(!super::has_packs(&overlay));
-    }
-
-    #[test]
-    fn run_repack_continues_after_command_failures() {
-        let tmp = tempfile::tempdir().unwrap();
-        let mirror = tmp.path().join("mirror");
-        std::fs::create_dir(&mirror).unwrap();
-        gix::init_bare(tmp.path().join("overlay")).unwrap();
-
-        super::run_repack(
-            tmp.path(),
-            std::sync::Arc::new(super::CacheStack::default()),
-        )
-        .unwrap();
-
-        // The mirror failure was only logged, and overlay compaction still ran.
-        assert!(!super::has_packs(&mirror));
     }
 }
