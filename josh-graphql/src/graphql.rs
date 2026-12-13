@@ -86,14 +86,95 @@ fn collect_paths(
     Ok(())
 }
 
-/// Apply the filter to `commit_id` and read back the commit it produced.
+#[derive(Debug)]
+pub struct MemoryAdmissionRequired;
+
+impl std::fmt::Display for MemoryAdmissionRequired {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("overlay memory admission required")
+    }
+}
+
+impl std::error::Error for MemoryAdmissionRequired {}
+
+fn admit_object_production(
+    context: &Context,
+    transaction: &cache::Transaction,
+) -> anyhow::Result<()> {
+    if transaction.memory_pressure() {
+        context.object_production.request();
+        return Err(MemoryAdmissionRequired.into());
+    }
+    Ok(())
+}
+
+fn admit_filter_application(
+    context: &Context,
+    transaction: &cache::Transaction,
+    filter: filter::Filter,
+    commit_id: gix_hash::ObjectId,
+) -> anyhow::Result<()> {
+    if !filter.is_nop()
+        && transaction.memory_pressure()
+        && josh_core::cached_filter_commit(transaction, filter, commit_id)?.is_none()
+    {
+        admit_object_production(context, transaction)?;
+    }
+    Ok(())
+}
+
+fn admit_derived_object_production(
+    context: &Context,
+    transaction: &cache::Transaction,
+    filter: filter::Filter,
+) -> anyhow::Result<()> {
+    if !filter.is_nop() {
+        admit_object_production(context, transaction)?;
+    }
+    Ok(())
+}
+
+fn filtered_commit_id(
+    context: &Context,
+    transaction: &cache::Transaction,
+    filter: filter::Filter,
+    commit_id: gix_hash::ObjectId,
+) -> anyhow::Result<gix_hash::ObjectId> {
+    admit_filter_application(context, transaction, filter, commit_id)?;
+    josh_core::filter_commit(transaction, filter, commit_id)
+}
+
 fn filtered_commit(
+    context: &Context,
     transaction: &cache::Transaction,
     filter: filter::Filter,
     commit_id: gix_hash::ObjectId,
 ) -> anyhow::Result<CommitData> {
-    let filtered = filter::apply_to_commit(filter, commit_id, transaction)?;
+    let filtered = filtered_commit_id(context, transaction, filter, commit_id)?;
     CommitData::read(transaction.odb(), filtered)
+}
+
+fn apply_rewrite(
+    context: &Context,
+    transaction: &cache::Transaction,
+    filter: filter::Filter,
+    commit_id: gix_hash::ObjectId,
+    input: Rewrite,
+) -> anyhow::Result<Rewrite> {
+    admit_filter_application(context, transaction, filter, commit_id)?;
+    filter::apply(transaction, filter, input)
+}
+
+fn find_original(
+    context: &Context,
+    transaction: &cache::Transaction,
+    filter: filter::Filter,
+    contained_in: gix_hash::ObjectId,
+    filtered: gix_hash::ObjectId,
+    linear: bool,
+) -> anyhow::Result<gix_hash::ObjectId> {
+    admit_derived_object_production(context, transaction, filter)?;
+    history::find_original(transaction, filter, contained_in, filtered, linear)
 }
 
 pub struct DiffPath {
@@ -123,9 +204,11 @@ impl Revision {
         let transaction = context.transaction.lock().unwrap();
         let odb = transaction.odb();
         let commit = CommitData::read(odb, self.commit_id)?;
-        let x = filter::apply(
+        let x = apply_rewrite(
+            context,
             &transaction,
             self.filter,
+            self.commit_id,
             Rewrite::from_tree(commit.tree_id()?),
         )?;
         let tree_id = x.tree_id();
@@ -154,33 +237,33 @@ impl Revision {
         // Existence/type probe: a bogus id (e.g. the zero oid `parents` substitutes when
         // find_original fails) must error here, not filter to a bogus hash under a nop filter.
         CommitData::read(transaction.odb(), self.commit_id)?;
-        let filter_commit = filter::apply_to_commit(self.filter, self.commit_id, &transaction)?;
+        let filter_commit = filtered_commit_id(context, &transaction, self.filter, self.commit_id)?;
         Ok(format!("{}", filter_commit))
     }
 
     fn author_email(&self, context: &Context) -> FieldResult<String> {
         let transaction = context.transaction.lock().unwrap();
-        let filter_commit = filtered_commit(&transaction, self.filter, self.commit_id)?;
+        let filter_commit = filtered_commit(context, &transaction, self.filter, self.commit_id)?;
         let email = filter_commit.parsed()?.author()?.email;
         Ok(String::from_utf8_lossy(email).into_owned())
     }
 
     fn summary(&self, context: &Context) -> FieldResult<String> {
         let transaction = context.transaction.lock().unwrap();
-        let filter_commit = filtered_commit(&transaction, self.filter, self.commit_id)?;
+        let filter_commit = filtered_commit(context, &transaction, self.filter, self.commit_id)?;
         Ok(filter_commit.summary().unwrap_or_default())
     }
 
     fn message(&self, context: &Context) -> FieldResult<String> {
         let transaction = context.transaction.lock().unwrap();
-        let filter_commit = filtered_commit(&transaction, self.filter, self.commit_id)?;
+        let filter_commit = filtered_commit(context, &transaction, self.filter, self.commit_id)?;
         let message = filter_commit.message()?;
         Ok(String::from_utf8_lossy(message).into_owned())
     }
 
     fn date(&self, format: String, context: &Context) -> FieldResult<String> {
         let transaction = context.transaction.lock().unwrap();
-        let filter_commit = filtered_commit(&transaction, self.filter, self.commit_id)?;
+        let filter_commit = filtered_commit(context, &transaction, self.filter, self.commit_id)?;
 
         let ts = filter_commit.parsed()?.committer()?.seconds();
 
@@ -197,9 +280,11 @@ impl Revision {
     ) -> FieldResult<Option<Revision>> {
         let commit_id = if let Some(true) = original {
             let transaction = context.transaction.lock().unwrap();
-            let filter_commit = filtered_commit(&transaction, self.filter, self.commit_id)?;
+            let filter_commit =
+                filtered_commit(context, &transaction, self.filter, self.commit_id)?;
 
-            history::find_original(
+            find_original(
+                context,
                 &transaction,
                 self.filter,
                 self.commit_id,
@@ -218,13 +303,15 @@ impl Revision {
 
     fn parents(&self, context: &Context) -> FieldResult<Vec<Revision>> {
         let transaction = context.transaction.lock().unwrap();
-        let filter_commit_id = filter::apply_to_commit(self.filter, self.commit_id, &transaction)?;
+        let filter_commit_id =
+            filtered_commit_id(context, &transaction, self.filter, self.commit_id)?;
 
         let parents = josh_core::git::read_parent_ids(transaction.odb(), filter_commit_id)?
             .into_iter()
             .map(|id| Revision {
                 filter: self.filter,
-                commit_id: history::find_original(
+                commit_id: find_original(
+                    context,
                     &transaction,
                     self.filter,
                     self.commit_id,
@@ -247,7 +334,7 @@ impl Revision {
         let limit = limit.unwrap_or(1) as usize;
         let offset = offset.unwrap_or(0) as usize;
         let transaction = context.transaction.lock().unwrap();
-        let filter_commit = filtered_commit(&transaction, self.filter, self.commit_id)?;
+        let filter_commit = filtered_commit(context, &transaction, self.filter, self.commit_id)?;
 
         // First parents only, followed just far enough to fill the requested window.
         let odb = transaction.odb();
@@ -265,8 +352,14 @@ impl Revision {
 
         {
             for i in 0..ids.len() {
-                let orig =
-                    history::find_original(&transaction, self.filter, contained_in, ids[i], true)?;
+                let orig = find_original(
+                    context,
+                    &transaction,
+                    self.filter,
+                    contained_in,
+                    ids[i],
+                    true,
+                )?;
 
                 if orig != gix_hash::ObjectId::null(gix_hash::Kind::Sha1) {
                     ids[i] = orig;
@@ -315,7 +408,7 @@ impl Revision {
         context: &Context,
     ) -> FieldResult<Option<Vec<DiffPath>>> {
         let transaction = context.transaction.lock().unwrap();
-        let filter_commit = filtered_commit(&transaction, self.filter, self.commit_id)?;
+        let filter_commit = filtered_commit(context, &transaction, self.filter, self.commit_id)?;
 
         let odb = transaction.odb();
         let (parent_id, parent_tree_id) = match filter_commit.first_parent_id() {
@@ -376,7 +469,13 @@ impl Revision {
         let odb = transaction.odb();
         let tree = CommitData::read(odb, self.commit_id)?.tree_id()?;
 
-        let x = filter::apply(&transaction, self.filter, Rewrite::from_tree(tree))?;
+        let x = apply_rewrite(
+            context,
+            &transaction,
+            self.filter,
+            self.commit_id,
+            Rewrite::from_tree(tree),
+        )?;
 
         if let Ok(Some(entry)) = tree::get_path_entry(&transaction, odb, x.tree_id(), &path) {
             if !entry.mode.is_tree() && !entry.mode.is_commit() {
@@ -400,7 +499,13 @@ impl Revision {
         let odb = transaction.odb();
         let tree = CommitData::read(odb, self.commit_id)?.tree_id()?;
 
-        let x = filter::apply(&transaction, self.filter, Rewrite::from_tree(tree))?;
+        let x = apply_rewrite(
+            context,
+            &transaction,
+            self.filter,
+            self.commit_id,
+            Rewrite::from_tree(tree),
+        )?;
 
         let path = std::path::Path::new(&path).to_owned();
 
@@ -433,6 +538,7 @@ impl Revision {
         let transaction = context.transaction.lock().unwrap();
         let commit = CommitData::read(transaction.odb(), self.commit_id)?;
 
+        admit_derived_object_production(context, &transaction, self.filter)?;
         let warnings = filter::compute_warnings(
             &transaction,
             self.filter,
@@ -451,7 +557,7 @@ impl Revision {
         let odb = transaction.odb();
         // Resolve the filtered tree through the commit-level cache (persistent, and already
         // warm in a history+search query: the history resolver just filtered this commit).
-        let filtered_id = filter::apply_to_commit(self.filter, self.commit_id, &transaction)?;
+        let filtered_id = filtered_commit_id(context, &transaction, self.filter, self.commit_id)?;
         if filtered_id == gix_hash::ObjectId::null(gix_hash::Kind::Sha1) {
             return Ok(Some(vec![]));
         }
@@ -461,6 +567,7 @@ impl Revision {
         // search_matches does all the filtering, so results are identical, just slower.
         let candidates = if filter::experimental_features_enabled() {
             let ifilterobj = filter::parse(":INDEX")?;
+            admit_object_production(context, &transaction)?;
             let index_tree = filter::apply(&transaction, ifilterobj, x.clone())?;
             josh_search::search_candidates(
                 odb,
@@ -612,6 +719,7 @@ impl Markers {
             marker_path(&commit, &self.topic).join(&self.path)
         } else {
             let t = CommitData::read(odb, self.commit_id)?.tree_id()?;
+            admit_derived_object_production(context, &transaction, self.filter)?;
             let o = filter::tree::original_path(&transaction, self.filter, t, &self.path)?;
             marker_path(&commit, &self.topic).join(o)
         };
@@ -671,6 +779,7 @@ impl Markers {
         let mtree = if self.filter.is_nop() {
             mtree
         } else {
+            admit_derived_object_production(context, &transaction, self.filter)?;
             filter::tree::repopulated_tree(
                 &transaction,
                 self.filter,
@@ -925,6 +1034,23 @@ impl FetchState {
     }
 }
 
+#[derive(Default)]
+pub struct ObjectProductionState {
+    admission_required: std::sync::atomic::AtomicBool,
+}
+
+impl ObjectProductionState {
+    fn request(&self) {
+        self.admission_required
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    pub fn take_admission_request(&self) -> bool {
+        self.admission_required
+            .swap(false, std::sync::atomic::Ordering::AcqRel)
+    }
+}
+
 pub struct Context {
     pub transaction: std::sync::Arc<std::sync::Mutex<cache::Transaction>>,
     pub transaction_mirror: std::sync::Arc<std::sync::Mutex<cache::Transaction>>,
@@ -935,6 +1061,7 @@ pub struct Context {
     /// False for local repos that have no upstream to fetch from.
     pub fetch_available: bool,
     pub fetch_state: FetchState,
+    pub object_production: ObjectProductionState,
 }
 
 impl juniper::Context for Context {}
@@ -989,6 +1116,7 @@ impl RevMut {
         let transaction = context.transaction.lock().unwrap();
 
         let filter_commit = filtered_commit(
+            context,
             &transaction,
             self.filter,
             gix_hash::ObjectId::from_str(&self.at)?,
@@ -1154,6 +1282,7 @@ pub fn context(
         to_push: std::sync::Arc::new(std::sync::Mutex::new(Default::default())),
         fetch_available,
         fetch_state: FetchState::default(),
+        object_production: ObjectProductionState::default(),
     }
 }
 
@@ -1184,4 +1313,133 @@ pub fn repo_schema(name: String, local: bool) -> RepoSchema {
         RepositoryMut {},
         EmptySubscription::new(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Fixture {
+        _dir: tempfile::TempDir,
+        context: Context,
+        commit: gix_hash::ObjectId,
+        filter: filter::Filter,
+    }
+
+    impl Fixture {
+        fn new(warm_filter: bool) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let repo = gix::init_bare(dir.path()).unwrap();
+            let cache = std::sync::Arc::new(cache::CacheStack::new());
+            let transaction = cache::TransactionContext::new(repo.path(), cache.clone())
+                .open()
+                .unwrap();
+            let transaction_mirror = cache::TransactionContext::new(repo.path(), cache)
+                .open()
+                .unwrap();
+            let context = context(transaction, transaction_mirror, false);
+            let filter = filter::parse(":/sub").unwrap();
+            let commit = {
+                let transaction = context.transaction.lock().unwrap();
+                let blob = josh_core::objects::write_blob(transaction.odb(), b"contents").unwrap();
+                let tree = filter::tree::insert_oid(
+                    transaction.odb(),
+                    filter::tree::empty_id(),
+                    std::path::Path::new("sub/file"),
+                    blob,
+                    0o100644,
+                )
+                .unwrap();
+                let signature = josh_core::git::josh_actor_signature().unwrap();
+                let commit = josh_core::objects::write_commit(
+                    transaction.odb(),
+                    tree,
+                    &[],
+                    &signature,
+                    &signature,
+                    "initial",
+                )
+                .unwrap();
+                if warm_filter {
+                    josh_core::filter_commit(&transaction, filter, commit).unwrap();
+                }
+                transaction.flush_mem_odb().unwrap();
+                commit
+            };
+            let store = josh_core::memodb::registry::shared(None, repo.objects.store());
+            store
+                .configure_packflow(
+                    josh_core::memodb::PackflowOptions {
+                        memory_high_bytes: 1,
+                        ..Default::default()
+                    },
+                    josh_core::cache::GIX_PACK_SLOTS as usize,
+                )
+                .unwrap();
+            store.write(gix_object::Kind::Blob, b"pressure");
+            Self {
+                _dir: dir,
+                context,
+                commit,
+                filter,
+            }
+        }
+    }
+
+    #[test]
+    fn cache_miss_warnings_and_ancestor_walks_request_admission() {
+        let fixture = Fixture::new(false);
+        let revision = Revision {
+            filter: fixture.filter,
+            commit_id: fixture.commit,
+        };
+        assert!(revision.warnings(&fixture.context).is_err());
+        assert!(fixture.context.object_production.take_admission_request());
+
+        let transaction = fixture.context.transaction.lock().unwrap();
+        let error = find_original(
+            &fixture.context,
+            &transaction,
+            fixture.filter,
+            fixture.commit,
+            fixture.commit,
+            false,
+        )
+        .unwrap_err();
+        assert!(error.is::<MemoryAdmissionRequired>());
+        assert!(fixture.context.object_production.take_admission_request());
+    }
+
+    #[test]
+    fn cached_commit_does_not_bypass_derived_object_production() {
+        let fixture = Fixture::new(true);
+        let revision = Revision {
+            filter: fixture.filter,
+            commit_id: fixture.commit,
+        };
+        assert!(revision.warnings(&fixture.context).is_err());
+        assert!(fixture.context.object_production.take_admission_request());
+    }
+
+    #[test]
+    fn cached_and_nop_filters_bypass_memory_admission() {
+        let warm = Fixture::new(true);
+        let transaction = warm.context.transaction.lock().unwrap();
+        assert!(filtered_commit_id(&warm.context, &transaction, warm.filter, warm.commit).is_ok());
+        assert!(!warm.context.object_production.take_admission_request());
+        drop(transaction);
+
+        let cold = Fixture::new(false);
+        let transaction = cold.context.transaction.lock().unwrap();
+        assert!(
+            filtered_commit_id(
+                &cold.context,
+                &transaction,
+                filter::Filter::new(),
+                cold.commit,
+            )
+            .is_ok()
+        );
+        assert!(!cold.context.object_production.take_admission_request());
+    }
 }

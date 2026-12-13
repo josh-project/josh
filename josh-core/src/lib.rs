@@ -117,6 +117,31 @@ pub fn reset_caches() -> anyhow::Result<()> {
     Ok(())
 }
 
+pub fn cached_filter_commit(
+    transaction: &cache::Transaction,
+    filterobj: filter::Filter,
+    oid: gix_hash::ObjectId,
+) -> anyhow::Result<Option<gix_hash::ObjectId>> {
+    let original_commit = objects::peel_to_commit(transaction.odb(), oid)?;
+    if let Some(cached) = transaction
+        .memo()
+        .references
+        .get(&filterobj.id(), &oid)
+        .filter(|oid| transaction.odb().contains(*oid))
+    {
+        return Ok(Some(cached));
+    }
+    let optimized = filter::opt::optimize(filterobj);
+    let Some(cached) = transaction.get_cached(optimized, original_commit)? else {
+        return Ok(None);
+    };
+    transaction
+        .memo()
+        .references
+        .insert(filterobj.id(), oid, cached);
+    Ok(Some(cached))
+}
+
 #[tracing::instrument(level = tracing::Level::TRACE, skip(transaction))]
 pub fn filter_commit(
     transaction: &cache::Transaction,

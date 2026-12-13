@@ -20,4 +20,8 @@ serde_json.workspace = true
 josh-core.workspace = true
 josh-graphql.workspace = true
 
+[dev-dependencies]
+gix.workspace = true
+tempfile.workspace = true
+
 [features]

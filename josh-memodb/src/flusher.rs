@@ -17,6 +17,11 @@
 //! the store's `Arc`; the worker snapshots the buffered objects and packs them with gix-pack
 //! straight into the store's object directory (see [`crate::pack`]) — no repository handle
 //! involved.
+//!
+//! The worker never sleeps on pack admission. A drain that reaches the hard limit retries with its
+//! reservation wait on the calling thread, and an overflow chunk is retried when reclamation or a
+//! released reservation notifies its store. One overlay's closed gate therefore cannot head-of-line
+//! block durable flushes for every other overlay.
 
 use std::sync::Arc;
 use std::sync::LazyLock;
@@ -33,8 +38,14 @@ enum Job {
     /// disk.
     Drain {
         store: Arc<MemOdb>,
-        ack: SyncSender<Result<(), String>>,
+        reservation: Option<crate::packflow::PackReservation>,
+        ack: SyncSender<Result<(), DrainError>>,
     },
+}
+
+enum DrainError {
+    AdmissionBlocked,
+    Failed(String),
 }
 
 struct Flusher {
@@ -53,22 +64,38 @@ impl Flusher {
                 while let Ok(job) = receiver.recv() {
                     match job {
                         Job::Chunk { store } => {
-                            let packed = match store.pack_to_disk() {
-                                Ok(_) => true,
+                            let (packed, admission_blocked) = match store.pack_to_disk_nonblocking()
+                            {
+                                Ok(_) => (true, false),
+                                Err(error)
+                                    if error.is::<crate::packflow::PackAdmissionBlocked>() =>
+                                {
+                                    (false, true)
+                                }
                                 Err(e) => {
                                     log::error!("background chunk flush failed: {e}");
-                                    false
+                                    (false, false)
                                 }
                             };
-                            store.finish_chunk(packed);
+                            store.finish_chunk(packed, admission_blocked);
                         }
-                        Job::Drain { store, ack } => {
-                            let _ = ack.send(
-                                store
-                                    .pack_to_disk()
-                                    .map(|_| ())
-                                    .map_err(|e| format!("{e:#}")),
-                            );
+                        Job::Drain {
+                            store,
+                            reservation,
+                            ack,
+                        } => {
+                            let result = match reservation {
+                                Some(reservation) => store.pack_to_disk_reserved(reservation),
+                                None => store.pack_to_disk_nonblocking(),
+                            };
+                            let result = result.map(|_| ()).map_err(|error| {
+                                if error.is::<crate::packflow::PackAdmissionBlocked>() {
+                                    DrainError::AdmissionBlocked
+                                } else {
+                                    DrainError::Failed(format!("{error:#}"))
+                                }
+                            });
+                            let _ = ack.send(result);
                         }
                     }
                 }
@@ -87,17 +114,27 @@ pub(crate) fn enqueue_chunk(store: Arc<MemOdb>) {
 /// Pack `store` to disk and block until it is done, so the objects are durable before the caller
 /// proceeds. Any queued chunks for the same store complete first (FIFO on the single worker).
 pub(crate) fn drain(store: Arc<MemOdb>) -> anyhow::Result<()> {
-    let (ack_tx, ack_rx) = sync_channel::<Result<(), String>>(1);
-    if FLUSHER
-        .sender
-        .send(Job::Drain { store, ack: ack_tx })
-        .is_err()
-    {
-        return Err(anyhow::anyhow!("mem-odb flusher channel disconnected"));
-    }
-    match ack_rx.recv() {
-        Ok(Ok(())) => Ok(()),
-        Ok(Err(msg)) => Err(anyhow::anyhow!(msg)),
-        Err(_) => Err(anyhow::anyhow!("mem-odb flusher ack channel disconnected")),
+    let mut reservation = None;
+    loop {
+        let (ack_tx, ack_rx) = sync_channel::<Result<(), DrainError>>(1);
+        if FLUSHER
+            .sender
+            .send(Job::Drain {
+                store: store.clone(),
+                reservation,
+                ack: ack_tx,
+            })
+            .is_err()
+        {
+            return Err(anyhow::anyhow!("mem-odb flusher channel disconnected"));
+        }
+        match ack_rx.recv() {
+            Ok(Ok(())) => return Ok(()),
+            Ok(Err(DrainError::AdmissionBlocked)) => {
+                reservation = Some(store.reserve_pack()?);
+            }
+            Ok(Err(DrainError::Failed(msg))) => return Err(anyhow::anyhow!(msg)),
+            Err(_) => return Err(anyhow::anyhow!("mem-odb flusher ack channel disconnected")),
+        }
     }
 }
