@@ -236,3 +236,27 @@ pub fn add_git_remote(
 
     Ok(())
 }
+
+pub fn set_branch_upstream(
+    repo: &gix::Repository,
+    branch: &str,
+    remote: &str,
+) -> anyhow::Result<()> {
+    let config_path = repo.common_dir().join("config");
+    let mut lock = gix::lock::File::acquire_to_update_resource(
+        &config_path,
+        gix::lock::acquire::Fail::Immediately,
+        None,
+    )?;
+    let mut config =
+        gix::config::File::from_path_no_includes(config_path, gix::config::Source::Local)?;
+
+    let mut branch_section = config.section_mut_or_create_new("branch", branch)?;
+    branch_section.set("remote", remote)?;
+    branch_section.set("merge", format!("refs/heads/{branch}"))?;
+
+    config.write_to(&mut lock)?;
+    lock.commit()?;
+
+    Ok(())
+}
