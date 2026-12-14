@@ -13,7 +13,8 @@ use josh_cli::commands::push::{PublishArgs, PushArgs};
 use josh_cli::commands::sync::SyncArgs;
 use josh_cli::config::{read_remote_config, write_remote_config};
 use josh_cli::forge::{Forge, GerritMode};
-use josh_core::git::{GitCommand, normalize_repo_path};
+use josh_cli::remote_ops;
+use josh_core::git::normalize_repo_path;
 
 #[derive(Debug, clap::Parser)]
 #[command(
@@ -545,32 +546,13 @@ fn handle_remote_add_repo(
     )
     .context("Failed to write remote config file")?;
 
-    // Set up a git remote that points to "." with a refspec to fetch filtered refs
-    // Add remote pointing to current directory
+    // Point the Git remote back at this repository so that git fetch
+    // retrieves the filtered refs from the remote's Josh namespace.
     let repo_remote = to_absolute_remote_url(&workdir.display().to_string())?;
-    GitCommand::new(
-        repo.git_dir(),
-        ["remote", "add", &args.name, &repo_remote],
-        std::iter::empty::<(&str, &str)>(),
-    )
-    .spawn()
-    .context("Failed to add git remote")?;
-
-    // Set up namespace configuration for the remote
     let namespace = format!("josh-{}", args.name);
     let uploadpack_cmd = format!("env GIT_NAMESPACE={} git upload-pack", namespace);
-
-    GitCommand::new(
-        repo.git_dir(),
-        [
-            "config",
-            &format!("remote.{}.uploadpack", args.name),
-            &uploadpack_cmd,
-        ],
-        std::iter::empty::<(&str, &str)>(),
-    )
-    .spawn()
-    .context("Failed to set remote uploadpack")?;
+    remote_ops::add_git_remote(&repo, &args.name, &repo_remote, &uploadpack_cmd)
+        .context("failed to add git remote")?;
 
     eprintln!(
         "Added remote '{}' with filter '{}'",
