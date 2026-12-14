@@ -237,34 +237,34 @@ pub fn has_tracked_changes(transaction: &crate::cache::Transaction) -> anyhow::R
     .is_empty())
 }
 
-/// A reusable reader for Git notes.
-pub struct NoteReader {
-    repo_path: PathBuf,
-}
+pub fn note_message(
+    repo: &gix::Repository,
+    notes_ref: &str,
+    commit_oid: gix_hash::ObjectId,
+) -> anyhow::Result<String> {
+    let hash = commit_oid.to_string();
+    let mut tree = repo.find_reference(notes_ref)?.peel_to_tree()?;
+    let mut remaining = hash.as_str();
 
-impl NoteReader {
-    pub fn open(repo_path: impl AsRef<std::path::Path>) -> anyhow::Result<Self> {
-        let repo = gix::open(repo_path.as_ref())?;
-        Ok(Self {
-            repo_path: repo.path().to_owned(),
-        })
+    while remaining.len() >= 2 {
+        if let Some(entry) = tree.find_entry(remaining) {
+            let mut blob = entry.object()?.try_into_blob()?;
+            return String::from_utf8(blob.take_data()).context("git note is not valid UTF-8");
+        }
+
+        // Let's split the hash into a directory portion and a remaining hash and try again.
+        let (prefix, rest) = remaining.split_at(2);
+        let Some(subtree) = tree.find_entry(prefix) else {
+            break;
+        };
+
+        tree = subtree.object()?.try_into_tree()?;
+        remaining = rest;
     }
 
-    pub fn message(
-        &self,
-        notes_ref: &str,
-        commit_oid: gix_hash::ObjectId,
-    ) -> anyhow::Result<String> {
-        let output = GitCommand::new(
-            &self.repo_path,
-            ["notes", "--ref", notes_ref, "show", &commit_oid.to_string()],
-            [] as [(&str, &str); 0],
-        )
-        .with_stdout(std::process::Stdio::piped())
-        .spawn()
-        .context("missing git note for commit")?;
-        String::from_utf8(output.stdout).context("git note is not valid UTF-8")
-    }
+    Err(anyhow!(
+        "missing git note for commit {commit_oid} in {notes_ref}"
+    ))
 }
 
 /// Spawn a git command. By default, when used in TTY environment,
@@ -774,6 +774,119 @@ mod tests {
 
             changed_entries(&transaction, broken_commit)
                 .expect_err("a commit referencing a missing tree must return an error");
+        }
+    }
+
+    mod note_message {
+        use crate::git::note_message;
+        use josh_test_support::fixtures::{commit, test_repo, tree_with_files};
+
+        fn create_notes_ref(repo: &gix::Repository, notes_ref: &str, files: &[(&str, &[u8])]) {
+            let tree = tree_with_files(repo, files);
+            let commit = commit(repo, tree, &[], "commit");
+
+            std::fs::create_dir_all(repo.path().join("refs/notes")).unwrap();
+            std::fs::write(repo.path().join(notes_ref), format!("{commit}\n")).unwrap();
+        }
+
+        #[test]
+        fn reads_note_for_requested_commit() {
+            let (_dir, repo) = test_repo();
+            let commit_oid =
+                gix_hash::ObjectId::from_hex(b"abcdef0123456789abcdef0123456789abcdef01").unwrap();
+            let notes_ref = "refs/notes/commits";
+            create_notes_ref(
+                &repo,
+                notes_ref,
+                &[
+                    (
+                        "1234567890abcdef1234567890abcdef12345678",
+                        b"unrelated note\n",
+                    ),
+                    (
+                        "abcdef0123456789abcdef0123456789abcdef01",
+                        b"hello\nworld\n",
+                    ),
+                ],
+            );
+
+            let note = note_message(&repo, notes_ref, commit_oid).unwrap();
+
+            assert_eq!(note, "hello\nworld\n")
+        }
+
+        #[test]
+        fn reads_note_with_two_character_filename() {
+            let (_dir, repo) = test_repo();
+            let commit_oid =
+                gix_hash::ObjectId::from_hex(b"abcdef0123456789abcdef0123456789abcdef01").unwrap();
+            let notes_ref = "refs/notes/commits";
+            create_notes_ref(
+                &repo,
+                notes_ref,
+                &[(
+                    "ab/cd/ef/01/23/45/67/89/ab/cd/ef/01/23/45/67/89/ab/cd/ef/01",
+                    b"hello\nworld\n",
+                )],
+            );
+
+            let note = note_message(&repo, notes_ref, commit_oid).unwrap();
+
+            assert_eq!(note, "hello\nworld\n")
+        }
+
+        #[test]
+        fn reads_note_from_requested_ref() {
+            let (_dir, repo) = test_repo();
+            let filename = "abcdef0123456789abcdef0123456789abcdef01";
+            let commit_oid = gix_hash::ObjectId::from_hex(filename.as_bytes()).unwrap();
+            create_notes_ref(
+                &repo,
+                "refs/notes/commits",
+                &[(filename, b"default note\n")],
+            );
+            create_notes_ref(&repo, "refs/notes/custom", &[(filename, b"custom note\n")]);
+
+            let note = note_message(&repo, "refs/notes/custom", commit_oid).unwrap();
+
+            assert_eq!(note, "custom note\n")
+        }
+
+        #[test]
+        fn missing_note_returns_an_error() {
+            let (_dir, repo) = test_repo();
+            let commit_oid =
+                gix_hash::ObjectId::from_hex(b"abcdaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa").unwrap();
+            let notes_ref = "refs/notes/commits";
+            create_notes_ref(
+                &repo,
+                notes_ref,
+                &[(
+                    "ab/cd/ef0123456789abcdef0123456789abcdef02",
+                    b"unrelated note\n",
+                )],
+            );
+
+            note_message(&repo, notes_ref, commit_oid)
+                .expect_err("a missing note should return an error");
+        }
+
+        #[test]
+        fn non_utf8_note_returns_an_error() {
+            let (_dir, repo) = test_repo();
+            let commit_oid =
+                gix_hash::ObjectId::from_hex(b"abcdef0123456789abcdef0123456789abcdef01").unwrap();
+            let notes_ref = "refs/notes/commits";
+            create_notes_ref(
+                &repo,
+                notes_ref,
+                &[(
+                    "abcdef0123456789abcdef0123456789abcdef01",
+                    b"hello\nworld\xff\n",
+                )],
+            );
+            note_message(&repo, notes_ref, commit_oid)
+                .expect_err("a non-utf8 note should return an error");
         }
     }
 }

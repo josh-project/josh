@@ -204,7 +204,7 @@ fn make_app() -> clap::Command {
 }
 
 struct GitNotesFilterHook {
-    notes: josh_core::git::NoteReader,
+    repo: gix::ThreadSafeRepository,
 }
 
 impl josh_core::cache::FilterHook for GitNotesFilterHook {
@@ -218,7 +218,8 @@ impl josh_core::cache::FilterHook for GitNotesFilterHook {
         } else {
             format!("refs/notes/{}", arg)
         };
-        let msg = self.notes.message(&notes_ref, commit_oid)?;
+        let msg =
+            josh_core::git::note_message(&self.repo.to_thread_local(), &notes_ref, commit_oid)?;
         josh_core::filter::parse(&msg)
     }
 }
@@ -296,7 +297,7 @@ fn run_filter(args: Vec<String>) -> anyhow::Result<i32> {
         .open()?;
 
     let hook = GitNotesFilterHook {
-        notes: josh_core::git::NoteReader::open(transaction.path())?,
+        repo: transaction.repo().into_sync(),
     };
     transaction = transaction.with_filter_hook(std::sync::Arc::new(hook));
 
