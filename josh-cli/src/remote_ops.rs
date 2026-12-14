@@ -203,3 +203,36 @@ pub fn apply_josh_filtering(
 
     crate::porcelain::parse_fetch_porcelain(&String::from_utf8_lossy(&output.stdout))
 }
+
+pub fn add_git_remote(
+    repo: &gix::Repository,
+    name: &str,
+    url: &str,
+    uploadpack: &str,
+) -> anyhow::Result<()> {
+    // Validate the remote name to gitoxide's standards.
+    gix::remote::name::validated(name)?;
+
+    let config_path = repo.common_dir().join("config");
+    let mut lock = gix::lock::File::acquire_to_update_resource(
+        &config_path,
+        gix::lock::acquire::Fail::Immediately,
+        None,
+    )?;
+    let mut config =
+        gix::config::File::from_path_no_includes(config_path, gix::config::Source::Local)?;
+
+    if config.section("remote", name).is_ok() {
+        anyhow::bail!("remote '{name}' already exists")
+    }
+
+    let mut new_remote_section = config.new_section("remote", name)?;
+    new_remote_section.set("url", url)?;
+    new_remote_section.set("fetch", format!("+refs/heads/*:refs/remotes/{name}/*"))?;
+    new_remote_section.set("uploadpack", uploadpack)?;
+
+    config.write_to(&mut lock)?;
+    lock.commit()?;
+
+    Ok(())
+}
