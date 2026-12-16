@@ -10,9 +10,11 @@ pub mod hash;
 pub mod mem_odb;
 pub mod odb;
 pub mod pack;
+mod packflow;
 pub mod registry;
 
 pub use hash::PassthroughHasher;
 pub use mem_odb::MemOdb;
 pub use odb::{Bytes, Odb};
+pub use packflow::{CompactionOptions, CompactionOutcome, ReaderPin};
 pub use registry::FlushGuard;

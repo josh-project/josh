@@ -6,10 +6,12 @@
 //! held strongly and never removed; a drained store is two empty collections.
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, LazyLock, Mutex};
 
-use crate::MemOdb;
+use gix_features::threading::OwnShared;
+
+use crate::{MemOdb, ReaderPin};
 
 static STORES: LazyLock<Mutex<HashMap<PathBuf, Arc<MemOdb>>>> = LazyLock::new(Default::default);
 
@@ -17,22 +19,37 @@ static STORES: LazyLock<Mutex<HashMap<PathBuf, Arc<MemOdb>>>> = LazyLock::new(De
 /// caller asks for none. Matches the limit josh-cli and josh-proxy ask for explicitly.
 const DEFAULT_LIMIT: usize = 128 * 1024 * 1024;
 
-/// The store for `objects_dir`, created on first use. `limit` is a budget for the objects
-/// directory, not for one transaction's buffer, so it only ever tightens (see
-/// [`MemOdb::tighten_limit`]).
-pub fn shared(limit: Option<usize>, objects_dir: &Path) -> Arc<MemOdb> {
+/// The store for `disk`, created on first use. `limit` is a budget for the objects directory,
+/// not for one transaction's buffer, so it only ever tightens (see [`MemOdb::tighten_limit`]).
+/// Each distinct long-lived disk store is attached to the visibility barrier before eviction.
+pub fn shared(limit: Option<usize>, disk: OwnShared<gix_odb::Store>) -> Arc<MemOdb> {
     let limit = Some(limit.unwrap_or(DEFAULT_LIMIT));
+    let objects_dir = disk.path();
     // Two handles can name the same objects directory differently (a relative path, a symlinked
     // checkout); resolving keeps them on one store. An unresolvable path is used as given.
     let key = std::fs::canonicalize(objects_dir).unwrap_or_else(|_| objects_dir.to_path_buf());
 
-    let mut stores = STORES.lock().unwrap();
-    let store = stores
-        .entry(key)
-        .or_insert_with(|| MemOdb::build(limit, objects_dir.to_path_buf(), None))
-        .clone();
+    let store = {
+        let mut stores = STORES.lock().unwrap();
+        stores
+            .entry(key)
+            .or_insert_with(|| MemOdb::build(limit, disk.clone(), None))
+            .clone()
+    };
+    store.attach_disk_store(disk);
     store.tighten_limit(limit);
     store
+}
+
+pub fn pin_reader(objects_dir: impl AsRef<std::path::Path>) -> Option<ReaderPin> {
+    let objects_dir = objects_dir.as_ref();
+    let key = std::fs::canonicalize(objects_dir).unwrap_or_else(|_| objects_dir.to_path_buf());
+    STORES
+        .lock()
+        .unwrap()
+        .get(&key)
+        .cloned()
+        .map(|store| store.reader_pin())
 }
 
 /// Flushes every registered store to disk when dropped. Keep one guard alive for the lifetime of
