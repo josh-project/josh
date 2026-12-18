@@ -50,7 +50,9 @@ Test josh clone with main branch as default
   ref: refs/heads/main\tHEAD (esc)
   c8050c5d4fc5f431e684ca501a7ff3db5aa47103\tHEAD (esc)
 
-  $ josh clone remote.git :/sub1 filtered-repo
+  # Disable Git's automatic tracking to ensure Josh sets the upstream itself.
+  $ GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=branch.autoSetupMerge GIT_CONFIG_VALUE_0=false \
+  > josh clone remote.git :/sub1 filtered-repo
   Added remote 'origin' with filter ':/sub1'
   Switched to a new branch 'main'
   

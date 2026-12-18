@@ -448,17 +448,8 @@ fn handle_clone(
         .with_context(|| format!("Failed to checkout branch {}", default_branch))?;
 
     // Set up upstream tracking for the branch
-    transaction
-        .spawn_git(
-            &[
-                "branch",
-                "--set-upstream-to",
-                &format!("origin/{}", default_branch),
-                &default_branch,
-            ],
-            &[],
-        )
-        .with_context(|| format!("Failed to set upstream for branch {}", default_branch))?;
+    remote_ops::set_branch_upstream(&transaction.repo(), &default_branch, "origin")
+        .with_context(|| format!("failed to set upstream for branch {default_branch}"))?;
 
     let output_dir = normalize_repo_path(transaction.path());
     let output_dir = output_dir.display().to_string();
