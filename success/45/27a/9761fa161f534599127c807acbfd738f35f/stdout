@@ -11,43 +11,47 @@
     },
     "cache_hits": {
       "counts": {
-        "Rust": 130
+        "Rust": 44
       },
       "adv_counts": {
-        "rust": 130
+        "rust": 44
       }
     },
     "cache_misses": {
-      "counts": {},
-      "adv_counts": {}
+      "counts": {
+        "Rust": 86
+      },
+      "adv_counts": {
+        "rust": 86
+      }
     },
     "cache_timeouts": 0,
     "cache_read_errors": 0,
     "non_cacheable_compilations": 0,
     "forced_recaches": 0,
     "cache_write_errors": 0,
-    "cache_writes": 0,
+    "cache_writes": 86,
     "cache_write_duration": {
-      "secs": 0,
-      "nanos": 0
+      "secs": 22,
+      "nanos": 658063239
     },
     "cache_read_hit_duration": {
-      "secs": 29,
-      "nanos": 801561372
+      "secs": 7,
+      "nanos": 720966740
     },
-    "compilations": 0,
+    "compilations": 86,
     "compiler_write_duration": {
-      "secs": 0,
-      "nanos": 0
+      "secs": 78,
+      "nanos": 314596303
     },
     "compile_fails": 3,
     "not_cached": {
-      "incremental": 1,
-      "missing emit": 1,
+      "missing input": 2,
+      "-o": 3,
       "crate-type": 18,
       "-": 1,
-      "missing input": 2,
-      "-o": 3
+      "missing emit": 1,
+      "incremental": 1
     },
     "dist_compiles": {},
     "dist_errors": 0
