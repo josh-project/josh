@@ -26,8 +26,6 @@ Clone the monorepo and link the lib/ view to its own remote.
 
   $ josh clone ${TESTTMP}/upstream :/ mono | sed "s|${TESTTMP}|\${TESTTMP}|g"
   Added remote 'origin' with filter ':/'
-  Already on 'master'
-  
   Cloned repository to: ${TESTTMP}/mono/
   $ cd mono
 

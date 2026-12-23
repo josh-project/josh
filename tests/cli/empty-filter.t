@@ -105,8 +105,6 @@ Test josh clone with filter that results in empty tree for some branches
 
   $ josh clone remote.git :/sub1 filtered-repo
   Added remote 'origin' with filter ':/sub1'
-  Already on 'master'
-  
   Cloned repository to: ${TESTTMP}/filtered-repo/
 
   $ cd filtered-repo

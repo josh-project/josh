@@ -1,3 +1,4 @@
+pub mod checkout;
 pub mod commands;
 pub mod completion;
 pub mod config;

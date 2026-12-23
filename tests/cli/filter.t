@@ -21,8 +21,6 @@ Test josh filter command - apply filtering without fetching
 
   $ josh clone ${TESTTMP}/remote/libs :/sub1 filtered-repo
   Added remote 'origin' with filter ':/sub1'
-  Already on 'master'
-  
   Cloned repository to: ${TESTTMP}/filtered-repo/
 
   $ cd filtered-repo

@@ -23,8 +23,6 @@
 
   $ josh clone ${TESTTMP}/remote/libs :/sub1 libs
   Added remote 'origin' with filter ':/sub1'
-  Already on 'master'
-  
   Cloned repository to: ${TESTTMP}/libs/
 
   $ cd libs
