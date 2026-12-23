@@ -29,8 +29,6 @@ Test josh clone via SSH (no filter)
 
   $ josh clone ssh://git@127.0.0.1:9001/$(pwd)/repo1-bare.git :/ repo1-clone-josh
   Added remote 'origin' with filter ':/'
-  Already on 'master'
-  
   Cloned repository to: ${TESTTMP}/repo1-clone-josh/
 
   $ cd repo1-clone-josh
@@ -47,8 +45,6 @@ Test josh clone via SSH (with filter)
 
   $ josh clone ssh://git@127.0.0.1:9001/$(pwd)/repo1-bare.git :/subdir repo1-clone-josh-filtered
   Added remote 'origin' with filter ':/subdir'
-  Already on 'master'
-  
   Cloned repository to: ${TESTTMP}/repo1-clone-josh-filtered/
 
   $ cd repo1-clone-josh-filtered
@@ -62,8 +58,6 @@ Test josh clone via SSH (with explicit filter argument)
 
   $ josh clone ssh://git@127.0.0.1:9001/$(pwd)/repo1-bare.git :/subdir repo1-clone-josh-explicit
   Added remote 'origin' with filter ':/subdir'
-  Already on 'master'
-  
   Cloned repository to: ${TESTTMP}/repo1-clone-josh-explicit/
 
   $ cd repo1-clone-josh-explicit

@@ -20,7 +20,7 @@ clap.workspace = true
 clap_complete.workspace = true
 dunce.workspace = true
 juniper.workspace = true
-gix = { workspace = true, features = ["status"] }
+gix = { workspace = true, features = ["status", "worktree-mutation"] }
 gix-hash.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
 serde.workspace = true

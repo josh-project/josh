@@ -13,7 +13,7 @@ use josh_cli::commands::push::{PublishArgs, PushArgs};
 use josh_cli::commands::sync::SyncArgs;
 use josh_cli::config::{read_remote_config, write_remote_config};
 use josh_cli::forge::{Forge, GerritMode};
-use josh_cli::remote_ops;
+use josh_cli::{checkout, remote_ops};
 use josh_core::git::normalize_repo_path;
 
 #[derive(Debug, clap::Parser)]
@@ -435,16 +435,12 @@ fn handle_clone(
         args.branch.clone()
     };
 
-    transaction
-        .spawn_git(
-            &[
-                "checkout",
-                "-b",
-                &default_branch,
-                &format!("origin/{}", default_branch),
-            ],
-            &[],
-        )
+    let remote_ref = format!("refs/remotes/origin/{default_branch}");
+    let commit_id = transaction
+        .resolve_ref(&remote_ref)?
+        .with_context(|| format!("failed to resolve {remote_ref}"))?;
+
+    checkout::initial(transaction.repo(), &default_branch, commit_id)
         .with_context(|| format!("Failed to checkout branch {}", default_branch))?;
 
     // Set up upstream tracking for the branch

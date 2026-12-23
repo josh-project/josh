@@ -28,7 +28,7 @@ Create a bare remote and seed it with some content
 Clone with josh filter
 
   $ josh clone ${TESTTMP}/remote :/sub1 filtered 2>&1 | tail -2
-  
+  Added remote 'origin' with filter ':/sub1'
   Cloned repository to: ${TESTTMP}/filtered/
   $ cd filtered
   $ git config user.email "josh@example.com"

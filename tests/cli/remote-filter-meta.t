@@ -52,8 +52,6 @@ Clone with the meta args: the kept merge must show up in the filtered history
 
   $ josh clone ${TESTTMP}/remote/libs ':~(history="keep-trivial-merges",gpgsig="norm-lf")[:/sub1]' libs
   Added remote 'origin' with filter ':~(history="keep-trivial-merges",gpgsig="norm-lf")[:/sub1]'
-  Already on 'master'
-  
   Cloned repository to: ${TESTTMP}/libs/
 
   $ cd libs
@@ -82,8 +80,6 @@ distinguishes the two and the args do not leak into the plain path)
   $ cd ${TESTTMP}
   $ josh clone ${TESTTMP}/remote/libs ':/sub1' libs-plain
   Added remote 'origin' with filter ':/sub1'
-  Already on 'master'
-  
   Cloned repository to: ${TESTTMP}/libs-plain/
 
   $ cd libs-plain
@@ -164,8 +160,6 @@ composed application josh-filter performs
   $ cd ${TESTTMP}
   $ josh clone ${TESTTMP}/remote/libs ':~(history="keep-trivial-merges")[:/sub1:prefix=libs]' libs-chain
   Added remote 'origin' with filter ':~(history="keep-trivial-merges")[:/sub1:prefix=libs]'
-  Already on 'master'
-  
   Cloned repository to: ${TESTTMP}/libs-chain/
 
   $ cd ${TESTTMP}/remote/libs

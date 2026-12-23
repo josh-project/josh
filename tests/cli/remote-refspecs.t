@@ -41,8 +41,6 @@ Test that josh clone also sets up proper refspecs
 
   $ josh clone ${TESTTMP}/remote/libs :/sub1 cloned-repo
   Added remote 'origin' with filter ':/sub1'
-  Already on 'master'
-  
   Cloned repository to: ${TESTTMP}/cloned-repo/
 
   $ cd cloned-repo

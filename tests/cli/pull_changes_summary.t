@@ -24,7 +24,7 @@ Create a bare remote and seed it with some content
 Clone twice with the same filter and author (second clone acts as a teammate)
 
   $ josh clone ${TESTTMP}/remote :/sub1 filtered 2>&1 | tail -2
-  
+  Added remote 'origin' with filter ':/sub1'
   Cloned repository to: ${TESTTMP}/filtered/
   $ cd filtered
   $ git config user.email "josh@example.com"
@@ -32,7 +32,7 @@ Clone twice with the same filter and author (second clone acts as a teammate)
   $ cd ..
 
   $ josh clone ${TESTTMP}/remote :/sub1 filtered2 2>&1 | tail -2
-  
+  Added remote 'origin' with filter ':/sub1'
   Cloned repository to: ${TESTTMP}/filtered2/
   $ cd filtered2
   $ git config user.email "josh@example.com"

@@ -13,7 +13,7 @@ Autostash: uncommitted changes survive a pull that touches the same file
   $ cd ${TESTTMP}
 
   $ josh clone ${TESTTMP}/remote/libs :/sub1 libs 2>&1 | tail -2
-  
+  Added remote 'origin' with filter ':/sub1'
   Cloned repository to: ${TESTTMP}/libs/
 
 Upstream changes the first line of file1
