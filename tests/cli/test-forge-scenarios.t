@@ -18,7 +18,7 @@ Setup: a bare test-forge remote and a clone with two changes.
   $ git push -q origin master
   $ cd ..
 
-  $ josh clone ${TESTTMP}/upstream :/sub1 w --forge test > /dev/null 2>&1
+  $ josh --store ${TESTTMP}/scenario-store clone ${TESTTMP}/upstream w --filter :/sub1 --mount origin --forge test > /dev/null 2>&1
   $ cd w
   $ git config user.email "josh@example.com"
   $ git config user.name "Josh"
