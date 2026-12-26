@@ -1,0 +1,71 @@
+{
+  "stats": {
+    "compile_requests": 1152,
+    "requests_unsupported_compiler": 0,
+    "requests_not_compile": 5,
+    "requests_not_cacheable": 185,
+    "requests_executed": 962,
+    "cache_errors": {
+      "counts": {},
+      "adv_counts": {}
+    },
+    "cache_hits": {
+      "counts": {
+        "Assembler": 115,
+        "Rust": 187,
+        "C/C++": 258
+      },
+      "adv_counts": {
+        "rust": 187,
+        "assemblerToPreprocess [gcc]": 115,
+        "c [gcc]": 258
+      }
+    },
+    "cache_misses": {
+      "counts": {
+        "Rust": 398
+      },
+      "adv_counts": {
+        "rust": 398
+      }
+    },
+    "cache_timeouts": 0,
+    "cache_read_errors": 0,
+    "non_cacheable_compilations": 0,
+    "forced_recaches": 0,
+    "cache_write_errors": 0,
+    "cache_writes": 398,
+    "cache_write_duration": {
+      "secs": 155,
+      "nanos": 998188242
+    },
+    "cache_read_hit_duration": {
+      "secs": 95,
+      "nanos": 855977254
+    },
+    "compilations": 398,
+    "compiler_write_duration": {
+      "secs": 540,
+      "nanos": 298452942
+    },
+    "compile_fails": 4,
+    "not_cached": {
+      "-": 4,
+      "missing input": 7,
+      "-o": 3,
+      "-E": 1,
+      "missing emit": 1,
+      "incremental": 17,
+      "crate-type": 152
+    },
+    "dist_compiles": {},
+    "dist_errors": 0
+  },
+  "cache_location": "s3, name: josh-project-cache, prefix: /",
+  "cache_size": null,
+  "max_cache_size": null,
+  "use_preprocessor_cache_mode": false,
+  "version": "0.14.0",
+  "basedirs": []
+}
+sccache: confirmed S3-backed cache
