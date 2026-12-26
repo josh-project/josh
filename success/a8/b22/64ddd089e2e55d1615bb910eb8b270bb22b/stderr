@@ -1,5 +1,5 @@
    Compiling git-tree-pretty v0.1.0 (/worktree/devtools/git-tree-pretty)
-    Finished `dev` profile [unoptimized + debuginfo] target(s) in 4.83s
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 3.96s
    Compiling git-tree-pretty v0.1.0 (/worktree/devtools/git-tree-pretty)
-    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.64s
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.46s
      Running unittests src/main.rs (/opt/build/cargo-build/debug/build/git-tree-pretty/2707df536c940547/out/git_tree_pretty-2707df536c940547)
