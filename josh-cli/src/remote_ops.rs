@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use anyhow::Context;
 
 use josh_core::filter::{self, Filter, flatten_chain};
@@ -112,8 +114,8 @@ pub fn step_ref_prefix(step_idx: usize, steps: &[Filter]) -> String {
 /// Apply a josh filter to all refs under `refs/josh/remotes/{remote_name}/*` and write
 /// the filtered commits to `refs/namespaces/josh-{remote_name}/refs/heads/*`.
 /// Also writes `refs/josh/filtered/` refs for the default branch and persists filter tree objects.
-/// Then runs `git fetch --porcelain {remote_name}` to expose them through the configured
-/// remote, returning the ref updates reported by the fetch.
+/// Stages remote-tracking ref updates in the transaction and returns the resulting changes
+/// without flushing buffered objects or pending refs.
 pub fn apply_josh_filtering(
     transaction: &josh_core::cache::Transaction,
     filter: josh_core::filter::Filter,
@@ -193,15 +195,91 @@ pub fn apply_josh_filtering(
             .context("failed to create filtered reference")?;
     }
 
-    // Stdout is piped for parsing; stderr keeps the default handling
-    // (inherited on a TTY, forwarded otherwise) so progress/errors reach the user.
-    let output = transaction
-        .git_command(&["fetch", "--porcelain", remote_name], &[])?
-        .with_stdout(std::process::Stdio::piped())
-        .spawn()
-        .context("failed to fetch filtered refs")?;
+    let checked_out_refs = josh_core::git::checked_out_refs(&transaction.repo())?;
+    // Update remote-tracking refs to point at the filtered tips and collect changes.
+    let mut ref_updates: Vec<RefUpdate> = Vec::new();
+    for (filtered_branch_name, new_tip) in &current_commits {
+        let Some(ref_update) = update_remote_tracking_ref(
+            transaction,
+            &checked_out_refs,
+            remote_name,
+            filtered_branch_name,
+            *new_tip,
+        )?
+        else {
+            continue;
+        };
+        ref_updates.push(ref_update);
+    }
 
-    crate::porcelain::parse_fetch_porcelain(&String::from_utf8_lossy(&output.stdout))
+    Ok(ref_updates)
+}
+
+fn update_remote_tracking_ref(
+    transaction: &josh_core::cache::Transaction,
+    checked_out_refs: &HashSet<String>,
+    remote_name: &str,
+    filtered_branch_name: &str,
+    new_tip: gix_hash::ObjectId,
+) -> anyhow::Result<Option<RefUpdate>> {
+    let reference = format!("refs/remotes/{remote_name}/{filtered_branch_name}");
+
+    // Skip symbolic destinations so a branch named HEAD cannot cause the entire
+    // fetch to fail when publishing remote-tracking refs.
+    if transaction.symref_target(&reference)?.is_some() {
+        return Ok(None);
+    }
+
+    let Some(previous_tip) = transaction.resolve_ref(&reference)? else {
+        transaction
+            .update_ref(
+                &reference,
+                josh_core::cache::Expected::Absent,
+                new_tip,
+                "josh filter",
+            )
+            .with_context(|| format!("failed to create remote-tracking ref '{reference}'"))?;
+
+        return Ok(Some(RefUpdate::New {
+            new: new_tip,
+            reference,
+        }));
+    };
+
+    if previous_tip == new_tip {
+        return Ok(None);
+    }
+
+    if checked_out_refs.contains(&reference) {
+        anyhow::bail!("refusing to update checked-out ref '{reference}'");
+    }
+
+    let is_fast_forward =
+        josh_core::objects::is_descendant_of(transaction.odb(), new_tip, previous_tip)?;
+
+    transaction
+        .update_ref(
+            &reference,
+            josh_core::cache::Expected::At(previous_tip),
+            new_tip,
+            "josh filter",
+        )
+        .with_context(|| format!("failed to update remote-tracking ref '{reference}'"))?;
+    let ref_update = if is_fast_forward {
+        RefUpdate::FastForward {
+            old: previous_tip,
+            new: new_tip,
+            reference,
+        }
+    } else {
+        RefUpdate::Forced {
+            old: previous_tip,
+            new: new_tip,
+            reference,
+        }
+    };
+
+    Ok(Some(ref_update))
 }
 
 pub fn add_git_remote(
@@ -259,4 +337,219 @@ pub fn set_branch_upstream(
     lock.commit()?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+
+    use josh_core::objects::{CommitData, write_commit_with_signatures_of};
+    use josh_test_support::fixtures::{commit, empty_tree, test_repo};
+
+    use super::*;
+
+    fn open_transaction(repo: &gix::Repository) -> josh_core::cache::Transaction {
+        let cache = std::sync::Arc::new(josh_core::cache::CacheStack::new());
+        josh_core::cache::TransactionContext::new(repo.path(), cache)
+            .open()
+            .unwrap()
+    }
+
+    fn set_remote_tracking_ref(
+        transaction: &josh_core::cache::Transaction,
+        refname: &str,
+        commit: gix_hash::ObjectId,
+    ) {
+        transaction
+            .update_ref(refname, josh_core::cache::Expected::Any, commit, "")
+            .unwrap();
+        transaction.flush_mem_odb().unwrap();
+    }
+
+    #[test]
+    fn missing_remote_tracking_ref_is_created_at_the_new_tip() {
+        let (_dir, repo) = test_repo();
+        let new_tip = commit(&repo, empty_tree(&repo), &[], "initial");
+        let transaction = open_transaction(&repo);
+
+        let updated_ref =
+            update_remote_tracking_ref(&transaction, &HashSet::new(), "origin", "main", new_tip)
+                .unwrap();
+
+        assert_eq!(
+            updated_ref,
+            Some(RefUpdate::New {
+                new: new_tip,
+                reference: "refs/remotes/origin/main".to_string()
+            })
+        );
+        assert_eq!(
+            transaction.resolve_ref("refs/remotes/origin/main").unwrap(),
+            Some(new_tip)
+        );
+    }
+
+    #[test]
+    fn unflushed_descendant_is_reported_as_a_fast_forward() {
+        let (_dir, repo) = test_repo();
+        let previous_tip = commit(&repo, empty_tree(&repo), &[], "initial");
+        let transaction = open_transaction(&repo);
+        set_remote_tracking_ref(&transaction, "refs/remotes/origin/main", previous_tip);
+        // Create a descendant tip that only exists in MemOdb.
+        let parent = CommitData::read(transaction.odb(), previous_tip).unwrap();
+        let new_tip = write_commit_with_signatures_of(
+            transaction.odb(),
+            &parent,
+            empty_tree(&repo),
+            &[previous_tip],
+            "descendant",
+        )
+        .unwrap();
+        assert!(!repo.has_object(new_tip));
+
+        let updated_ref =
+            update_remote_tracking_ref(&transaction, &HashSet::new(), "origin", "main", new_tip)
+                .unwrap();
+
+        assert_eq!(
+            updated_ref,
+            Some(RefUpdate::FastForward {
+                old: previous_tip,
+                new: new_tip,
+                reference: "refs/remotes/origin/main".to_string()
+            })
+        );
+        assert_eq!(
+            transaction.resolve_ref("refs/remotes/origin/main").unwrap(),
+            Some(new_tip)
+        );
+    }
+
+    #[test]
+    fn divergent_history_is_reported_as_a_forced_update() {
+        let (_dir, repo) = test_repo();
+        let parent = commit(&repo, empty_tree(&repo), &[], "initial");
+        let previous_tip = commit(&repo, empty_tree(&repo), &[parent], "previous tip");
+        let new_tip = commit(&repo, empty_tree(&repo), &[parent], "new tip");
+        let transaction = open_transaction(&repo);
+        set_remote_tracking_ref(&transaction, "refs/remotes/origin/main", previous_tip);
+
+        let updated_ref =
+            update_remote_tracking_ref(&transaction, &HashSet::new(), "origin", "main", new_tip)
+                .unwrap();
+
+        assert_eq!(
+            updated_ref,
+            Some(RefUpdate::Forced {
+                old: previous_tip,
+                new: new_tip,
+                reference: "refs/remotes/origin/main".to_string()
+            })
+        );
+        assert_eq!(
+            transaction.resolve_ref("refs/remotes/origin/main").unwrap(),
+            Some(new_tip)
+        );
+    }
+
+    #[test]
+    fn unchanged_tip_produces_no_update() {
+        let (_dir, repo) = test_repo();
+        let original_tip = commit(&repo, empty_tree(&repo), &[], "initial");
+        let transaction = open_transaction(&repo);
+        set_remote_tracking_ref(&transaction, "refs/remotes/origin/main", original_tip);
+
+        let updated_ref = update_remote_tracking_ref(
+            &transaction,
+            &HashSet::new(),
+            "origin",
+            "main",
+            original_tip,
+        )
+        .unwrap();
+
+        assert_eq!(updated_ref, None);
+        assert_eq!(
+            transaction.resolve_ref("refs/remotes/origin/main").unwrap(),
+            Some(original_tip)
+        );
+    }
+
+    #[test]
+    fn unchanged_checked_out_remote_tracking_ref_produces_no_update() {
+        let (_dir, repo) = test_repo();
+        let original_tip = commit(&repo, empty_tree(&repo), &[], "initial");
+        let transaction = open_transaction(&repo);
+        set_remote_tracking_ref(&transaction, "refs/remotes/origin/main", original_tip);
+        let checked_out_refs = HashSet::from(["refs/remotes/origin/main".to_string()]);
+
+        let updated_ref = update_remote_tracking_ref(
+            &transaction,
+            &checked_out_refs,
+            "origin",
+            "main",
+            original_tip,
+        )
+        .unwrap();
+
+        assert_eq!(updated_ref, None);
+        assert_eq!(
+            transaction.resolve_ref("refs/remotes/origin/main").unwrap(),
+            Some(original_tip)
+        );
+    }
+
+    #[test]
+    fn updating_a_checked_out_remote_tracking_ref_fails() {
+        let (_dir, repo) = test_repo();
+        let previous_tip = commit(&repo, empty_tree(&repo), &[], "initial");
+        let new_tip = commit(&repo, empty_tree(&repo), &[previous_tip], "descendant");
+        let transaction = open_transaction(&repo);
+        set_remote_tracking_ref(&transaction, "refs/remotes/origin/main", previous_tip);
+        let checked_out_refs = HashSet::from(["refs/remotes/origin/main".to_string()]);
+
+        let err =
+            update_remote_tracking_ref(&transaction, &checked_out_refs, "origin", "main", new_tip)
+                .expect_err("updating a checked-out remote-tracking ref should fail");
+
+        assert!(err.to_string().contains("refs/remotes/origin/main"));
+        assert_eq!(
+            transaction.resolve_ref("refs/remotes/origin/main").unwrap(),
+            Some(previous_tip)
+        );
+    }
+
+    #[test]
+    fn symbolic_remote_tracking_refs_are_left_untouched() {
+        let (_dir, repo) = test_repo();
+        let main_tip = commit(&repo, empty_tree(&repo), &[], "main");
+        let head_branch_tip = commit(&repo, empty_tree(&repo), &[main_tip], "HEAD");
+        let transaction = open_transaction(&repo);
+        set_remote_tracking_ref(&transaction, "refs/remotes/origin/main", main_tip);
+        // origin/HEAD serves as a symbolic ref to the remote's default branch.
+        transaction
+            .create_symref("refs/remotes/origin/HEAD", "refs/remotes/origin/main", "")
+            .unwrap();
+
+        // Fetching a branch literally named HEAD would update that same ref.
+        let updated_ref = update_remote_tracking_ref(
+            &transaction,
+            &HashSet::new(),
+            "origin",
+            "HEAD",
+            head_branch_tip,
+        )
+        .unwrap();
+
+        assert_eq!(updated_ref, None);
+        assert_eq!(
+            transaction.resolve_ref("refs/remotes/origin/main").unwrap(),
+            Some(main_tip)
+        );
+        assert_eq!(
+            transaction
+                .symref_target("refs/remotes/origin/HEAD")
+                .unwrap(),
+            Some("refs/remotes/origin/main".to_string())
+        );
+    }
 }

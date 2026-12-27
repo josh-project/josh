@@ -570,6 +570,7 @@ fn handle_filter(
     let default_branch = josh_cli::remote_ops::resolve_default_branch(transaction, &args.remote)?;
 
     josh_cli::remote_ops::apply_josh_filtering(transaction, filter, &args.remote, &default_branch)?;
+    transaction.flush_mem_odb()?;
 
     println!(
         "Applied filter '{}' to remote '{}'",
