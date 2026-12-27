@@ -1,6 +1,7 @@
 use anyhow::{Context, anyhow};
 pub use gix::diff::tree::recorder::Change as EntryChange;
 use josh_gix_ext::peel_to_commit;
+use std::collections::HashSet;
 use std::io::IsTerminal;
 use std::path::PathBuf;
 use std::str::FromStr;
@@ -215,6 +216,38 @@ pub fn discover_repository_paths() -> anyhow::Result<RepositoryPaths> {
         git_dir: repo.path().to_owned(),
         common_dir: repo.common_dir().to_owned(),
     })
+}
+
+/// Collect the refs checked out in the main and linked worktrees.
+pub fn checked_out_refs(repo: &gix::Repository) -> anyhow::Result<HashSet<String>> {
+    let checked_out_ref = |repo: &gix::Repository| -> anyhow::Result<Option<String>> {
+        let Some(mut reference) = repo.head_ref()? else {
+            return Ok(None);
+        };
+        reference.follow_to_object()?;
+        Ok(Some(reference.name().to_string()))
+    };
+
+    let mut refs = HashSet::new();
+
+    let main_repo = repo.main_repo()?;
+    // A bare repository's HEAD identifies its default branch, not a checked-out branch.
+    if main_repo.workdir().is_some()
+        && let Some(name) = checked_out_ref(&main_repo)?
+    {
+        refs.insert(name);
+    }
+
+    for worktree in repo.worktrees()? {
+        // Gives us access to the worktree's metadata even when the working directory is unavailable.
+        let worktree_repo = worktree.into_repo_with_possibly_inaccessible_worktree()?;
+
+        if let Some(name) = checked_out_ref(&worktree_repo)? {
+            refs.insert(name);
+        }
+    }
+
+    Ok(refs)
 }
 
 /// Safely update the worktree to `commit_oid` without overwriting conflicting changes.
@@ -887,6 +920,148 @@ mod tests {
             );
             note_message(&repo, notes_ref, commit_oid)
                 .expect_err("a non-utf8 note should return an error");
+        }
+    }
+
+    mod checked_out_refs {
+        use std::collections::HashSet;
+
+        use crate::git::{GitCommand, checked_out_refs};
+        use gix::refs::{
+            Target,
+            transaction::{Change, RefEdit},
+        };
+        use josh_test_support::fixtures::{commit, empty_tree, test_repo};
+
+        fn set_ref(repo: &gix::Repository, name: &str, target: gix::refs::Target) {
+            let edit = RefEdit {
+                change: Change::Update {
+                    log: Default::default(),
+                    expected: gix::refs::transaction::PreviousValue::Any,
+                    new: target,
+                },
+                name: name.try_into().unwrap(),
+                deref: false,
+            };
+            repo.edit_reference(edit).unwrap();
+        }
+
+        #[test]
+        fn includes_the_branch_checked_out_in_the_main_worktree() {
+            let (_dir, mut repo) = test_repo();
+            repo.committer_or_set_generic_fallback().unwrap();
+            let tip = commit(&repo, empty_tree(&repo), &[], "initial");
+            // HEAD -> refs/heads/main -> tip
+            set_ref(&repo, "refs/heads/main", Target::Object(tip));
+            set_ref(
+                &repo,
+                "HEAD",
+                Target::Symbolic("refs/heads/main".try_into().unwrap()),
+            );
+
+            let checked_out_refs = checked_out_refs(&repo).unwrap();
+
+            assert_eq!(
+                checked_out_refs,
+                HashSet::from(["refs/heads/main".to_string()])
+            );
+        }
+
+        #[test]
+        fn includes_branches_checked_out_in_linked_worktrees() {
+            let (_dir, mut repo) = test_repo();
+            repo.committer_or_set_generic_fallback().unwrap();
+            let tip = commit(&repo, empty_tree(&repo), &[], "initial");
+            set_ref(&repo, "HEAD", Target::Object(tip));
+            // Create a worktree with a branch named feature.
+            GitCommand::new(
+                repo.path(),
+                ["worktree", "add", "-b", "feature", "feature-worktree"],
+                [] as [(&str, &str); 0],
+            )
+            .spawn()
+            .unwrap();
+            // Create another worktree with a branch named feature.
+            GitCommand::new(
+                repo.path(),
+                [
+                    "worktree",
+                    "add",
+                    "-b",
+                    "other-feature",
+                    "other-feature-worktree",
+                ],
+                [] as [(&str, &str); 0],
+            )
+            .spawn()
+            .unwrap();
+
+            let checked_out_refs = checked_out_refs(&repo).unwrap();
+
+            assert_eq!(
+                checked_out_refs,
+                HashSet::from([
+                    "refs/heads/feature".to_string(),
+                    "refs/heads/other-feature".to_string()
+                ])
+            );
+        }
+
+        #[test]
+        fn ignores_detached_heads() {
+            let (_dir, mut repo) = test_repo();
+            repo.committer_or_set_generic_fallback().unwrap();
+            let tip = commit(&repo, empty_tree(&repo), &[], "initial");
+            set_ref(&repo, "refs/heads/main", Target::Object(tip));
+            // HEAD points to the same commit as main, but independently (detached).
+            set_ref(&repo, "HEAD", Target::Object(tip));
+
+            let checked_out_refs = checked_out_refs(&repo).unwrap();
+
+            assert_eq!(checked_out_refs, HashSet::new());
+        }
+
+        #[test]
+        fn ignores_the_head_of_a_bare_repository() {
+            let dir = tempfile::tempdir().unwrap();
+            let repo = gix::init_bare(dir.path()).unwrap();
+            let tip = commit(&repo, empty_tree(&repo), &[], "initial");
+            set_ref(&repo, "refs/heads/main", Target::Object(tip));
+            set_ref(
+                &repo,
+                "HEAD",
+                Target::Symbolic("refs/heads/main".try_into().unwrap()),
+            );
+
+            let checked_out_refs = checked_out_refs(&repo).unwrap();
+
+            assert_eq!(checked_out_refs, HashSet::new());
+        }
+
+        #[test]
+        fn returns_the_terminal_ref_for_a_chain_of_symbolic_refs() {
+            let (_dir, mut repo) = test_repo();
+            repo.committer_or_set_generic_fallback().unwrap();
+            let tip = commit(&repo, empty_tree(&repo), &[], "initial");
+            // A chain of refs going HEAD -> refs/heads/alias -> refs/heads/main ..
+            set_ref(&repo, "refs/heads/main", Target::Object(tip));
+            set_ref(
+                &repo,
+                "refs/heads/alias",
+                Target::Symbolic("refs/heads/main".try_into().unwrap()),
+            );
+            set_ref(
+                &repo,
+                "HEAD",
+                Target::Symbolic("refs/heads/alias".try_into().unwrap()),
+            );
+
+            let checked_out_refs = checked_out_refs(&repo).unwrap();
+
+            assert_eq!(
+                checked_out_refs,
+                HashSet::from(["refs/heads/main".to_string()]) // .. resolves to just the final ref.
+            );
         }
     }
 }
