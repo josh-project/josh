@@ -13,6 +13,8 @@ pub struct LinkArgs {
 pub enum LinkCommand {
     /// Add a link to a view of a remote repository
     Add(LinkAddArgs),
+    /// Import a linked repository's history into the metarepo
+    Import(LinkImportArgs),
     /// Remove a link
     Rm(LinkRmArgs),
     /// List links
@@ -43,6 +45,13 @@ pub struct LinkAddArgs {
 }
 
 #[derive(Debug, clap::Parser)]
+pub struct LinkImportArgs {
+    /// Link id
+    #[arg()]
+    pub id: String,
+}
+
+#[derive(Debug, clap::Parser)]
 pub struct LinkRmArgs {
     /// Link id
     #[arg()]
@@ -56,6 +65,7 @@ pub fn handle_link(
     josh_core::filter::check_experimental_features_enabled("josh link")?;
     match &args.command {
         LinkCommand::Add(add_args) => handle_link_add(add_args, transaction),
+        LinkCommand::Import(import_args) => handle_link_import(import_args, transaction),
         LinkCommand::Rm(rm_args) => handle_link_rm(rm_args, transaction),
         LinkCommand::List => handle_link_list(transaction),
     }
@@ -389,6 +399,99 @@ pub fn add_submodule_links(
     }
 
     Ok(combined_filter)
+}
+
+fn handle_link_import(
+    args: &LinkImportArgs,
+    transaction: &josh_core::cache::Transaction,
+) -> anyhow::Result<()> {
+    use josh_core::{filter, git, objects};
+
+    anyhow::ensure!(transaction.repo().is_bare(), "Metarepo must be bare");
+    let view = josh_view::read_view(transaction, &args.id)?
+        .with_context(|| format!("link '{}' does not exist", args.id))?;
+    let link = view
+        .link
+        .with_context(|| format!("view '{}' is not a link", args.id))?;
+    // Parsing can split a nested mount into a chain of subdirectory filters.
+    let mount = match filter::to_op(filter::opt::simplify(view.filter)) {
+        filter::Op::Subdir(path)
+            if !path.as_os_str().is_empty()
+                && path
+                    .components()
+                    .all(|c| matches!(c, std::path::Component::Normal(_))) =>
+        {
+            path
+        }
+        _ => anyhow::bail!(
+            "Link '{}' must use a simple subdirectory filter (for example :/apps/web)",
+            args.id
+        ),
+    };
+    let destination = Path::new("content").join(&mount);
+
+    let previous_master = transaction
+        .resolve_ref("refs/heads/master")?
+        .context("Metarepo is not initialized; run josh-cq init")?;
+    let odb = transaction.odb();
+    let previous_tree = git::read_tree_id(odb, previous_master)?;
+    anyhow::ensure!(
+        filter::tree::get_path_entry(transaction, odb, previous_tree, &destination)?.is_none(),
+        "Destination '{}' for link '{}' is already populated",
+        destination.display(),
+        args.id
+    );
+
+    transaction
+        .spawn_git(
+            &[
+                "fetch",
+                "--quiet",
+                "--no-tags",
+                "--no-recurse-submodules",
+                "--",
+                &link.url,
+                &link.tracked_ref,
+            ],
+            &[],
+        )
+        .with_context(|| format!("Failed to fetch link '{}'", args.id))?;
+    let source = git::resolve_fetch_head(transaction)?;
+    let prefix = filter::to_filter(filter::Op::Prefix(destination));
+    let imported = josh_core::filter_commit(transaction, prefix, source)?;
+
+    // The histories are independent: merge against an empty base without walking both graphs.
+    let tree = objects::merge_trees(
+        odb,
+        filter::tree::empty_id(),
+        previous_tree,
+        git::read_tree_id(odb, imported)?,
+    )
+    .with_context(|| format!("Failed to merge imported link '{}'", args.id))?;
+    let signature = git::user_signature(transaction)?;
+    let message = format!("josh link import {}", args.id);
+    let merge = objects::write_commit(
+        odb,
+        tree,
+        &[previous_master, imported],
+        &signature,
+        &signature,
+        &message,
+    )?;
+    transaction.update_ref(
+        "refs/heads/master",
+        josh_core::cache::Expected::At(previous_master),
+        merge,
+        &message,
+    )?;
+    transaction.flush_mem_odb()?;
+
+    println!(
+        "Imported link '{}' into content/{}",
+        args.id,
+        mount.display()
+    );
+    Ok(())
 }
 
 fn handle_link_rm(
