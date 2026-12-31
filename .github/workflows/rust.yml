@@ -64,7 +64,7 @@ jobs:
       shell: bash
       run: .github/workflows/scripts/install-podman.sh
     - name: Install Rust toolchain
-      uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # stable
+      uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # stable
       with:
         toolchain: stable
     - name: Bootstrap josh binary
@@ -152,7 +152,7 @@ jobs:
         git fetch --no-tags --depth=1 origin "refs/heads/${DEFAULT_BRANCH}"
         git checkout --detach FETCH_HEAD
     - name: Install Rust toolchain
-      uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # stable
+      uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # stable
       with:
         toolchain: stable
     - name: Bootstrap josh binary
