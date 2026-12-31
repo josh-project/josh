@@ -9,6 +9,9 @@
       :/a
       :/b
   ]
+  $ josh-filter --fmt ${FILTER_HASH}
+  :/a
+  :/b
   $ git-tree-pretty ${FILTER_HASH}
   .
   └── compose/
@@ -169,7 +172,8 @@ Exclude of compose should not be split out
   > p/au/bs/gt = :/m/bs/m2/i/tgt
   > x/d = :/a/x/d
   > EOF
-  $ josh-filter -p --file f
+  $ josh-filter --fmt --file f
+  $ cat f
   :/a:[
       a = :[
           ::b/
@@ -200,7 +204,8 @@ Exclude of compose should not be split out
   >     ::c/
   > ]]
   > EOF
-  $ josh-filter -p --file f
+  $ josh-filter --fmt --file f
+  $ cat f
   b = :subtract[
       :/b
       :/c
@@ -253,7 +258,8 @@ Exclude of compose should not be split out
   > ]
   > EOF
 
-  $ josh-filter -p --file f
+  $ josh-filter --fmt --file f
+  $ cat f
   x/g = :/a/x/g
 
   $ cat > f <<EOF
@@ -302,7 +308,8 @@ Exclude of compose should not be split out
   > ]
   > EOF
 
-  $ josh-filter -p --file f
+  $ josh-filter --fmt --file f
+  $ cat f
   x/g = :subtract[
       :/a/x/g
       :/m/bs/m2/i/tc/i1
@@ -313,7 +320,8 @@ Exclude of compose should not be split out
   > a/subsub2 = :/sub1/subsub2
   > EOF
 
-  $ josh-filter -p --file f
+  $ josh-filter --fmt --file f
+  $ cat f
   a = :/sub1:[
       ::subsub1/
       ::subsub2/
@@ -325,7 +333,8 @@ Subdir only filters should not reorder filters that share a prefix
   > :/x/subsub2
   > EOF
 
-  $ josh-filter -p --file f
+  $ josh-filter --fmt --file f
+  $ cat f
   a/subsub1 = :/sub1/subsub1
   :/x/subsub2
 
@@ -334,7 +343,8 @@ Subdir only filters should not reorder filters that share a prefix
   > a/subsub1 = :/sub1/subsub1
   > EOF
 
-  $ josh-filter -p --file f
+  $ josh-filter --fmt --file f
+  $ cat f
   :/x/subsub2
   a/subsub1 = :/sub1/subsub1
 

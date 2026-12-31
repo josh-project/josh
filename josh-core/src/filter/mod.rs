@@ -19,7 +19,7 @@ pub use josh_filter::opt;
 pub use josh_filter::opt::invert;
 pub use josh_filter::persist::{peel_filter, peel_op, to_filter, to_op, to_ops};
 pub use josh_filter::{Filter, InsertContent, Op, RevMatch};
-pub use josh_filter::{as_file, pretty, spec};
+pub use josh_filter::{as_file, format_workspace, pretty, spec};
 
 mod object_deref;
 pub mod text;

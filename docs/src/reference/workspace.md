@@ -62,6 +62,20 @@ entry to the ``workspace.josh`` file and commit that.
 You can add the mapping at the end of the file using a simple syntax, and rely on josh to rewrite
 it for you in a canonical way.
 
+To format it in place before committing, run:
+
+    $ josh-filter --fmt --file workspace.josh
+
+This simplifies the filter and combines mappings while preserving comments and
+revision expressions without resolving them. It does not require a Git repository.
+`--fmt` writes top-level entries directly to the file specified by `--file`, or prints
+them when the source is an argument. `-p` prints the filter without modifying the
+file and retains an outer `:[...]` when needed.
+A `:squash(...)` containing revision expressions is written as `:rev(...)` with later
+entries first, so they take precedence when expressions select the same commit.
+Combining either output mode with `--reverse`, `--single`, `--squash-pattern`, or
+`--squash-file` formats the transformed filter instead.
+
     ...
     new/mapping/location/in/workspace = :/new/mapping/location/in/monorepo
 
