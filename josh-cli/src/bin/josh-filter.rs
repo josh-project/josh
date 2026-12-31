@@ -102,7 +102,7 @@ fn make_app() -> clap::Command {
             clap::Arg::new("file")
                 .value_hint(clap::ValueHint::FilePath)
                 .long("file")
-                .help("Read filter spec from file"),
+                .help("Read filter spec from file; with --fmt, format the file in place"),
         )
         .arg(
             clap::Arg::new("update")
@@ -138,8 +138,15 @@ fn make_app() -> clap::Command {
         .arg(
             clap::Arg::new("print-filter")
                 .action(clap::ArgAction::SetTrue)
-                .help("Pretty print the filter and exit")
+                .help("Simplify and print with an outer compose when needed, preserving source comments and revision expressions; then exit")
                 .short('p'),
+        )
+        .arg(
+            clap::Arg::new("fmt")
+                .long("fmt")
+                .action(clap::ArgAction::SetTrue)
+                .conflicts_with("print-filter")
+                .help("Simplify and format without an outer compose, preserving source comments and revision expressions; with --file, write in place, otherwise print; then exit"),
         )
         .arg(
             clap::Arg::new("filter-id")
@@ -271,10 +278,49 @@ fn run_filter(args: Vec<String>) -> anyhow::Result<i32> {
     }
     let specstr = args.get_one::<String>("filter").unwrap();
     let is_from_file = args.get_one::<String>("file").is_some();
-    let specstr = args
-        .get_one::<String>("file")
-        .and_then(|f| read_to_string(f).ok())
-        .unwrap_or(specstr.to_string());
+    let specstr = if let Some(path) = args.get_one::<String>("file") {
+        read_to_string(path).with_context(|| format!("Failed to read filter file {path}"))?
+    } else {
+        specstr.to_string()
+    };
+    let stored_filter = if is_from_file {
+        None
+    } else {
+        gix_hash::ObjectId::from_str(specstr.trim()).ok()
+    };
+
+    let output_filter = |formatted: &str| -> anyhow::Result<()> {
+        if args.get_flag("fmt")
+            && let Some(path) = args.get_one::<String>("file")
+        {
+            if formatted != specstr {
+                std::fs::write(path, formatted)
+                    .with_context(|| format!("Failed to write filter file {path}"))?;
+            }
+        } else {
+            print!("{formatted}");
+        }
+        Ok(())
+    };
+
+    let print_indent = if args.get_flag("fmt") {
+        Some(0)
+    } else if args.get_flag("print-filter") {
+        Some(4)
+    } else {
+        None
+    };
+
+    if let Some(indent) = print_indent
+        && stored_filter.is_none()
+        && !args.get_flag("reverse")
+        && !args.get_flag("single")
+        && args.get_one::<String>("squash-pattern").is_none()
+        && args.get_one::<String>("squash-file").is_none()
+    {
+        output_filter(&josh_core::filter::format_workspace(&specstr, indent)?)?;
+        return Ok(0);
+    }
 
     let repo_path = josh_core::git::discover_repository_paths()?.git_dir;
 
@@ -301,15 +347,10 @@ fn run_filter(args: Vec<String>) -> anyhow::Result<i32> {
     };
     transaction = transaction.with_filter_hook(std::sync::Arc::new(hook));
 
-    // If the filter spec doesn't contain a colon and it's not from a file,
-    // treat it as a SHA and read from tree
-    let mut filterobj = if specstr.contains(':') || is_from_file {
-        josh_core::filter::parse(&specstr)?
-    } else {
-        // Try to parse as SHA and read filter from tree
-        let tree_oid = gix_hash::ObjectId::from_str(specstr.trim())
-            .with_context(|| format!("Invalid filter spec or SHA: {}", specstr))?;
+    let mut filterobj = if let Some(tree_oid) = stored_filter {
         josh_core::filter::from_tree(&transaction, tree_oid)?
+    } else {
+        josh_core::filter::parse(&specstr)?
     };
 
     let revspecs = args
@@ -362,16 +403,13 @@ fn run_filter(args: Vec<String>) -> anyhow::Result<i32> {
         filterobj = squash_ids_filter(&ids).chain(filterobj);
     };
 
-    if args.get_flag("print-filter") {
+    if let Some(indent) = print_indent {
         let filterobj = if args.get_flag("reverse") {
             josh_core::filter::invert(filterobj)?
         } else {
             filterobj
         };
-        println!(
-            "{}",
-            josh_core::filter::pretty(filterobj, if args.contains_id("file") { 0 } else { 4 })
-        );
+        output_filter(&josh_core::filter::as_file(filterobj, indent))?;
         return Ok(0);
     }
 

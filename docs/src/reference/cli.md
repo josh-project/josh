@@ -448,7 +448,18 @@ josh-filter :/docs abc1234 --update refs/my/filtered
 
 # Filter every local branch into refs/filtered/heads/
 josh-filter :/docs --revspec 'refs/heads/*:refs/filtered/heads/*'
+
+# Format source without resolving revision expressions or opening a repository
+josh-filter -p ':$.={#baseline|#^}:/src:/nested'
+
+# Format a workspace file in place
+josh-filter --fmt --file workspace.josh
 ```
+
+`-p` retains an outer `:[...]` when needed to compose the printed filter with another
+filter. `--fmt` formats top-level entries directly: with `--file`, it rewrites that
+file in place without printing; with an argument, it prints the formatted source.
+`-p` prints without modifying the input file. These output modes are mutually exclusive.
 
 **Options:**
 
@@ -456,13 +467,14 @@ josh-filter :/docs --revspec 'refs/heads/*:refs/filtered/heads/*'
 |------|-------------|
 | `--update <ref>` | Ref to update with the filtered result (default: `FILTERED_HEAD`) |
 | `--revspec <source>:<destination>` | Filter all matching refs into mapped destination refs; may be repeated |
-| `--file <path>` | Read filter spec from a file |
+| `--file <path>` | Read filter spec from a file; with `--fmt`, format it in place |
 | `--squash-pattern <pattern>` | Squash commits matching the pattern |
 | `--squash-file <path>` | Read squash patterns from a file |
 | `--single` | Produce a single squashed commit |
 | `-d` | Discovery mode: populate cache with probable filters |
 | `-t` | Output Chrome tracing data |
-| `-p` | Print the filter spec (and exit) |
+| `-p` | Simplify and print with an outer compose when needed, preserving comments and unresolved revision expressions; then exit |
+| `--fmt` | Simplify and format without an outer compose, preserving comments and unresolved revision expressions; rewrite `--file` in place or print argument input, then exit |
 | `-i` | Print the filter ID (and exit) |
 | `-s` | Print cache statistics |
 | `-n` | Skip loading the cache |

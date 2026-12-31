@@ -731,7 +731,7 @@ pub fn get_comments(filter_spec: &str) -> Result<String, String> {
 
 #[derive(pest_derive::Parser)]
 #[grammar = "flang/grammar.pest"]
-struct Grammar;
+pub(super) struct Grammar;
 
 #[cfg(test)]
 mod tests {

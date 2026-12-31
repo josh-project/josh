@@ -114,7 +114,7 @@ This one tag is an annotated tag, to make sure those are handled as well
   86871b8775ad3baca86484337d1072aa1d386f7e refs/heads/branch2
   97c6007771c497c9530d61aa89af663daebb1625 refs/heads/filtered
   1d69b7d2651f744be3416f2ad526aeccefb99310 refs/heads/master
-  $ josh-filter -s --squash-file squashlist :author=\"John\ Doe\"\;\"new@e.mail\" --update refs/heads/filtered -p > filter.josh
+  $ josh-filter -s --squash-file squashlist :author=\"John\ Doe\"\;\"new@e.mail\" --update refs/heads/filtered --fmt > filter.josh
   $ cat filter.josh
   :rev(==86871b8775ad3baca86484337d1072aa1d386f7e:"refs/heads/branch2",==97c6007771c497c9530d61aa89af663daebb1625:"refs/heads/filtered",==1d69b7d2651f744be3416f2ad526aeccefb99310:"refs/heads/master",_:SQUASH):author="John Doe";"new@e.mail"
 
