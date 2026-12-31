@@ -59,7 +59,7 @@
   $ git commit -m "add 1X" 1> /dev/null
 
   $ josh-filter -s :workspace=ws --reverse master --update refs/heads/filtered
-  fdfbfdcdc052aeb50f5033ec3d7f0cee3340d253
+  f82ec19fbb23a16638da9f4e534d977b97180d95
   [2] :[
       a = :/sub1:exclude[::file1]
       ::sub2/subsub/
@@ -68,14 +68,14 @@
   [3] reachable_roots
   [3] sequence_number
   $ josh-filter -s :workspace=ws --reverse --check-roundtrip master --update refs/heads/filtered
-  Roundtrip failed
+  f82ec19fbb23a16638da9f4e534d977b97180d95
   [2] :[
       a = :/sub1:exclude[::file1]
       ::sub2/subsub/
   ]
   [3] :workspace=ws
-  [9] reachable_roots
-  [9] sequence_number
+  [4] reachable_roots
+  [4] sequence_number
   $ git checkout master
   Switched to branch 'master'
 
@@ -96,5 +96,5 @@
       ├── fileX
       │   ┆  ws_content
       └── workspace.josh
-          ┆  a = :/sub1:exclude[::file1]
           ┆  ::sub2/subsub/
+          ┆  a = :/sub1:exclude[::file1]

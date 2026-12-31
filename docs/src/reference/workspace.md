@@ -59,8 +59,9 @@ Map a shared path into a workspace
 To add shared path to a location in the workspace that does not exist yet, first add an
 entry to the ``workspace.josh`` file and commit that.
 
-You can add the mapping at the end of the file using a simple syntax, and rely on josh to rewrite
-it for you in a canonical way.
+You can add the mapping at the end of the file using a simple syntax. Josh validates
+`workspace.josh` on push but preserves its contents, including formatting, comments, and
+revision object expressions.
 
 To format it in place before committing, run:
 

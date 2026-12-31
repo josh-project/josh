@@ -78,9 +78,9 @@
   $ git commit -m "add ws_created_file" 1> /dev/null
 
   $ josh-filter :workspace=ws master --update refs/heads/ws --reverse
-  f662f202fb7aa7eb2b875c1c7522dd3ffd85d2aa
+  1697d1f6f06f9ac673b73df36b53defc40368753
   $ josh-filter :workspace=ws master --update refs/heads/ws --reverse --check-roundtrip
-  Roundtrip failed
+  1697d1f6f06f9ac673b73df36b53defc40368753
 
   $ git checkout master
   Switched to branch 'master'
@@ -98,8 +98,8 @@
       │   └── file1
       │       ┆  ws_content
       ├── workspace.josh
-      │   ┆  c = :/sub1
       │   ┆  a/b = :/sub2
+      │   ┆  c = :/sub1
       └── ws_created_file
           ┆  contents3
 

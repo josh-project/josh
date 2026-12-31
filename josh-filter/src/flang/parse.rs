@@ -712,23 +712,6 @@ pub fn parse_with_resolver(
     )
 }
 
-/// Get the potential leading comments from a workspace.josh as a string
-pub fn get_comments(filter_spec: &str) -> Result<String, String> {
-    if let Ok(r) = Grammar::parse(Rule::workspace_file, filter_spec) {
-        let mut r = r;
-        let r = r.next().unwrap();
-        if let Some(pair) = r.into_inner().next() {
-            return match pair.as_rule() {
-                Rule::workspace_comments => Ok(pair.as_str().to_string()),
-                Rule::compose => Ok("".to_string()),
-                _ => Err(format!("Invalid workspace:\n----\n{}\n----", filter_spec)),
-            };
-        }
-    }
-
-    Err(format!("Invalid workspace:\n----\n{}\n----", filter_spec))
-}
-
 #[derive(pest_derive::Parser)]
 #[grammar = "flang/grammar.pest"]
 pub(super) struct Grammar;

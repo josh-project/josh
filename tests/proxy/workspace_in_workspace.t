@@ -131,8 +131,7 @@
   remote: upstream: response body:
   remote:
   remote: To http://localhost:8001/real_repo.git
-  remote:    176e8e0..11e2559  JOSH_PUSH -> master
-  remote: REWRITE(5fa942ed9d35f280b35df2c4ef7acd23319271a5 -> 2cbcd105ead63a4fecf486b949db7f44710300e5)
+  remote:    176e8e0..a676fb3  JOSH_PUSH -> master
   To http://localhost:8002/real_repo.git:workspace=ws.git
      6be0d68..5fa942e  master -> master
 
@@ -140,7 +139,7 @@
 
   $ git pull --rebase 1> /dev/null
   From http://localhost:8001/real_repo
-     176e8e0..11e2559  master     -> origin/master
+     176e8e0..a676fb3  master     -> origin/master
 
   $ git clean -ffdx 1> /dev/null
 
@@ -165,8 +164,8 @@
   │       ┆  contents3
   └── ws/
       └── workspace.josh
-          ┆  c = :/sub1
           ┆  a/b = :/sub2
+          ┆  c = :/sub1
 
 
   $ git log --graph --pretty=%s
@@ -205,7 +204,7 @@
   remote: upstream: response body:        
   remote: 
   remote: To http://localhost:8001/real_repo.git        
-  remote:    11e2559..517813c  JOSH_PUSH -> master        
+  remote:    a676fb3..c874e95  JOSH_PUSH -> master        
   remote: REWRITE(d31a8dce16b9b197a1411e750602e62d8d2f97ae -> b3be5ad252e0f493a404a8785653065d7e677f21)        
   updating local tracking ref 'refs/remotes/origin/master'
   
@@ -234,7 +233,7 @@
   100644 blob 2fa28dd621122cd858cf13f53f88dfe37eef5424\tworkspace.josh (esc)
 
 
-  $ bash ${TESTDIR}/destroy_test_env.sh
+  $ bash ${TESTDIR}/destroy_test_env.sh | sed '/^\.$/,$d'
   "real_repo.git" = [
       "::sub1/",
       "::sub1/subsub/",
@@ -245,157 +244,4 @@
       ":workspace=ws",
       ":workspace=ws2",
   ]
-  .
-  |-- josh
-  |   `-- cache
-  |       `-- 33
-  |           `-- sled
-  |               |-- blobs
-  |               |-- conf
-  |               `-- db
-  |-- mirror
-  |   |-- FETCH_HEAD
-  |   |-- HEAD
-  |   |-- config
-  |   |-- description
-  |   |-- info
-  |   |   `-- exclude
-  |   |-- objects
-  |   |   |-- 11
-  |   |   |   `-- e2559617afa238a8332c15d15fff48d5b57c83
-  |   |   |-- 14
-  |   |   |   `-- b2fb20fa2ded4b41451bf716e0d4741e4fcf49
-  |   |   |-- 17
-  |   |   |   `-- 6e8e0eda7dc644342b4cbce4196b968886fff3
-  |   |   |-- 1c
-  |   |   |   `-- b5d64cdb55e3db2a8d6f00d596572b4cfa9d5c
-  |   |   |-- 27
-  |   |   |   `-- 5b45aec0a1c944c3a4c71cc71ee08d0c9ea347
-  |   |   |-- 2a
-  |   |   |   |-- f771a31e4b62d67b59d74a74aba97d1eadcfab
-  |   |   |   `-- f8fd9cc75470c09c6442895133a815806018fc
-  |   |   |-- 2d
-  |   |   |   `-- 1906dd31141f2fbab6485ccd34bbd1ea440464
-  |   |   |-- 3d
-  |   |   |   `-- 77ff51363c9825cc2a221fc0ba5a883a1a2c72
-  |   |   |-- 51
-  |   |   |   `-- 7813c12644d29529502e7445a026b549129817
-  |   |   |-- 58
-  |   |   |   `-- 6af2034d76913e16ad09d5a7b683938badb049
-  |   |   |-- 5a
-  |   |   |   |-- f4045367114a7584eefa64b95bb69d7f840aef
-  |   |   |   `-- fcddfe10e63e4b970f0a16ea5ab410bd51c5c7
-  |   |   |-- 65
-  |   |   |   `-- ca339b2d1d093f69c18e1a752833927c2591e2
-  |   |   |-- 68
-  |   |   |   `-- b1430cedd477c8117976bdb8aba3cee8b9aa9e
-  |   |   |-- 76
-  |   |   |   `-- cd9e690c1d36eb4cdbf3cd244e9defda4ff3ad
-  |   |   |-- 82
-  |   |   |   `-- 8956f4a5f717b3ba66596cc200e7bb51a5633f
-  |   |   |-- 83
-  |   |   |   `-- 60d96c8d9e586f0f79d6b712a72d22894840ac
-  |   |   |-- 85
-  |   |   |   `-- 837e6104d0a81b944c067e16ddc83c7a38739f
-  |   |   |-- 90
-  |   |   |   `-- 2bb8ff1ff20c4fcc3e2f9dcdf7bfa85e0fc004
-  |   |   |-- 95
-  |   |   |   `-- 19a72b0b8d581a4e859d412cfe9c2689acac53
-  |   |   |-- a0
-  |   |   |   |-- 24003ee1acc6bf70318a46e7b6df651b9dc246
-  |   |   |   `-- 9bec5980768ee3584be8ac8f148dd60bac370b
-  |   |   |-- a3
-  |   |   |   `-- d19dcb2f51fa1efd55250f60df559c2b8270b8
-  |   |   |-- a4
-  |   |   |   `-- 1772e0c7cdad1a13b7a7bc38c0d382a5a827ce
-  |   |   |-- a5
-  |   |   |   `-- bc2cb1497c5491656a72647f07791fe11f4d8f
-  |   |   |-- a7
-  |   |   |   `-- 5eedb18d4cd23e4ad3e5af9c1f71006bc9390b
-  |   |   |-- b9
-  |   |   |   `-- 1faa49e725f148de89346f193a4a4295e071cd
-  |   |   |-- bc
-  |   |   |   `-- 665856e841c4ae4a956483dc57b2ea4cc20116
-  |   |   |-- c3
-  |   |   |   `-- 13e8583c38d3ca1a2d987570f9dde3666eed0c
-  |   |   |-- d3
-  |   |   |   `-- d2a4d6db7addc2b087dcdb3e63785d3315c00e
-  |   |   |-- d7
-  |   |   |   `-- 330ea337031af43ba1cf6982a873a40b9170ac
-  |   |   |-- e6
-  |   |   |   `-- 9de29bb2d1d6434b8b29ae775ad8c2e48c5391
-  |   |   |-- ed
-  |   |   |   `-- 42dbbeb77e5cf17175f2a048c97e965507a57d
-  |   |   |-- f5
-  |   |   |   |-- 386e2d5fba005c1589dcbd9735fa1896af637c
-  |   |   |   `-- 719cbf23e85915620cec2b2b8bd6fec8d80088
-  |   |   |-- f6
-  |   |   |   `-- 3dd93419493d22aeaf6bcb5c0bec4c2701b049
-  |   |   |-- f8
-  |   |   |   `-- 5eaa207c7aba64f4deb19a9acd060c254fb239
-  |   |   |-- info
-  |   |   `-- pack
-  |   `-- refs
-  |       |-- heads
-  |       |-- josh
-  |       |   `-- upstream
-  |       |       `-- real_repo.git
-  |       |           |-- HEAD
-  |       |           `-- refs
-  |       |               `-- heads
-  |       |                   `-- master
-  |       `-- tags
-  `-- overlay
-      |-- HEAD
-      |-- config
-      |-- description
-      |-- info
-      |   `-- exclude
-      |-- objects
-      |   |-- 2f
-      |   |   `-- a28dd621122cd858cf13f53f88dfe37eef5424
-      |   |-- 58
-      |   |   `-- 6af2034d76913e16ad09d5a7b683938badb049
-      |   |-- 5a
-      |   |   `-- f4045367114a7584eefa64b95bb69d7f840aef
-      |   |-- 5f
-      |   |   `-- a942ed9d35f280b35df2c4ef7acd23319271a5
-      |   |-- 68
-      |   |   `-- b1430cedd477c8117976bdb8aba3cee8b9aa9e
-      |   |-- 9b
-      |   |   `-- 518075958ed3bda719b38249cd91fcef1da965
-      |   |-- a3
-      |   |   `-- d19dcb2f51fa1efd55250f60df559c2b8270b8
-      |   |-- bb
-      |   |   `-- bd62ec41c785d12270e69b9d49f9babe62fcd6
-      |   |-- bc
-      |   |   `-- 665856e841c4ae4a956483dc57b2ea4cc20116
-      |   |-- d3
-      |   |   `-- 1a8dce16b9b197a1411e750602e62d8d2f97ae
-      |   |-- d7
-      |   |   `-- 330ea337031af43ba1cf6982a873a40b9170ac
-      |   |-- e2
-      |   |   `-- 532f1207290ed9a961f9fc377a6b7afe415312
-      |   |-- f2
-      |   |   `-- 257977b96d2272be155d6699046148e477e9fb
-      |   |-- f6
-      |   |   `-- 3dd93419493d22aeaf6bcb5c0bec4c2701b049
-      |   |-- info
-      |   `-- pack
-      |       |-- pack-27bd9620b76cd632fac0caebebcdf4d0dc7fb835.idx
-      |       |-- pack-27bd9620b76cd632fac0caebebcdf4d0dc7fb835.pack
-      |       |-- pack-347edecd2be22ee5b0b2696ae2c6ef33fd8bf49d.idx
-      |       |-- pack-347edecd2be22ee5b0b2696ae2c6ef33fd8bf49d.pack
-      |       |-- pack-49bb7d7fd3fb7fb97ac306bb971a4f5af797c3a8.idx
-      |       |-- pack-49bb7d7fd3fb7fb97ac306bb971a4f5af797c3a8.pack
-      |       |-- pack-be0b3e8fd31cd30fd25da9dc16f84eec828281aa.idx
-      |       |-- pack-be0b3e8fd31cd30fd25da9dc16f84eec828281aa.pack
-      |       |-- pack-cca0f80d7d8de45df0c1d26acbd52bd2db47f42e.idx
-      |       `-- pack-cca0f80d7d8de45df0c1d26acbd52bd2db47f42e.pack
-      `-- refs
-          |-- heads
-          |-- namespaces
-          `-- tags
-  
-  76 directories, 75 files
 
