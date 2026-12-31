@@ -131,8 +131,7 @@
   remote: upstream: response body:
   remote:
   remote: To http://localhost:8001/real_repo.git
-  remote:    176e8e0..11e2559  JOSH_PUSH -> master
-  remote: REWRITE(5fa942ed9d35f280b35df2c4ef7acd23319271a5 -> 2cbcd105ead63a4fecf486b949db7f44710300e5)
+  remote:    176e8e0..a676fb3  JOSH_PUSH -> master
   To http://localhost:8002/real_repo.git:workspace=ws.git
      6be0d68..5fa942e  master -> master
 
@@ -140,7 +139,7 @@
 
   $ git pull --rebase 1> /dev/null
   From http://localhost:8001/real_repo
-     176e8e0..11e2559  master     -> origin/master
+     176e8e0..a676fb3  master     -> origin/master
 
   $ git clean -ffdx 1> /dev/null
 
@@ -165,8 +164,8 @@
   │       ┆  contents3
   └── ws/
       └── workspace.josh
-          ┆  c = :/sub1
           ┆  a/b = :/sub2
+          ┆  c = :/sub1
 
 
   $ git log --graph --pretty=%s
@@ -205,7 +204,7 @@
   remote: upstream: response body:        
   remote: 
   remote: To http://localhost:8001/real_repo.git        
-  remote:    11e2559..517813c  JOSH_PUSH -> master        
+  remote:    a676fb3..c874e95  JOSH_PUSH -> master        
   remote: REWRITE(d31a8dce16b9b197a1411e750602e62d8d2f97ae -> b3be5ad252e0f493a404a8785653065d7e677f21)        
   updating local tracking ref 'refs/remotes/origin/master'
   

@@ -14,7 +14,7 @@ pub use josh_filter::filter::index;
 pub use josh_filter::filter::reachable_roots;
 pub use josh_filter::filter::sequence_number;
 pub use josh_filter::filter::squash_to_rev;
-pub use josh_filter::flang::parse::{ObjectKind, ObjectResolver, get_comments, parse};
+pub use josh_filter::flang::parse::{ObjectKind, ObjectResolver, parse};
 pub use josh_filter::opt;
 pub use josh_filter::opt::invert;
 pub use josh_filter::persist::{peel_filter, peel_op, to_filter, to_op, to_ops};
@@ -1674,8 +1674,18 @@ fn unapply_per_rev_filter(
     match op {
         Op::Workspace(path) => {
             let odb = transaction.odb();
-            let tree = pre_process_tree(transaction, tree, parent_commit)?;
             let tree_reader = tree::read_tree(transaction, odb, tree)?;
+            let ws_file =
+                tree::get_blob_at(transaction, odb, &tree_reader, Path::new("workspace.josh"));
+            let parsed = if let Some(parent_commit) = parent_commit {
+                let resolver = RevisionObjectResolver::new(transaction, parent_commit);
+                josh_filter::parse_with_resolver(&ws_file, &resolver)?
+            } else {
+                parse(&ws_file)?
+            };
+            if invert(parsed).is_err() {
+                return Err(anyhow!("Invalid workspace: not reversible"));
+            }
             let parent_reader = tree::read_tree(transaction, odb, parent_tree)?;
             let workspace = get_filter(
                 transaction,
@@ -1766,44 +1776,6 @@ fn unapply_per_rev_filter(
         }
         _ => Ok(None),
     }
-}
-
-fn pre_process_tree(
-    transaction: &cache::Transaction,
-    tree: gix_hash::ObjectId,
-    input_commit: Option<gix_hash::ObjectId>,
-) -> anyhow::Result<gix_hash::ObjectId> {
-    let odb = transaction.odb();
-    let path = Path::new("workspace.josh");
-    let ws_file = tree::get_blob(transaction, odb, tree, path);
-    let parsed = if let Some(input_commit) = input_commit {
-        let resolver = RevisionObjectResolver::new(transaction, input_commit);
-        josh_filter::parse_with_resolver(&ws_file, &resolver)?
-    } else {
-        filter::parse(&ws_file)?
-    };
-
-    if invert(parsed).is_err() {
-        return Err(anyhow!("Invalid workspace: not reversible"));
-    }
-
-    let mut blob = String::new();
-    if let Ok(c) = get_comments(&ws_file)
-        && !c.is_empty()
-    {
-        blob = c;
-    }
-    let blob = &format!("{}{}\n", blob, pretty(parsed, 0));
-
-    let tree = tree::insert_oid(
-        odb,
-        tree,
-        path,
-        odb.write(gix_object::Kind::Blob, blob.as_bytes()),
-        0o100644, // Should this handle filemode?
-    )?;
-
-    Ok(tree)
 }
 
 /// Compute warnings for a filter applied to `tree`.

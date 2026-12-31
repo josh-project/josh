@@ -57,8 +57,8 @@ Flushed credential cache
   remote: upstream: response body:
   remote:
   remote: To http://localhost:8001/real_repo.git
-  remote:    81c59c0..37c79e6  JOSH_PUSH -> master
-  remote: REWRITE(85ee20960c56619305e098b301d8253888b6ce5b -> 705dcb4e33bd0dd3f95d5831fc8dc8a41ca3e566)
+  remote:    81c59c0..08f2352  JOSH_PUSH -> master
+  remote: REWRITE(85ee20960c56619305e098b301d8253888b6ce5b -> 526df0a1280f4bb65270ba1a3c18dee539f02e64)
   To http://localhost:8002/real_repo.git:workspace=ws.git
    * [new branch]      HEAD -> master
 
@@ -83,19 +83,17 @@ Flushed credential cache
   │       └── file1
   │           ┆  contents1
   └── workspace.josh
-      ┆  a = :/sub1:[
-      ┆      ::subsub1/
-      ┆      ::subsub2/
-      ┆  ]
+      ┆  a/subsub1 = :/sub1/subsub1
+      ┆  a/subsub2 = :/sub1/subsub2
 
   $ cd ${TESTTMP}/real_repo
   $ git pull --rebase
   From http://localhost:8001/real_repo
-     81c59c0..37c79e6  master     -> origin/master
-  Updating 81c59c0..37c79e6
+     81c59c0..08f2352  master     -> origin/master
+  Updating 81c59c0..08f2352
   Fast-forward
-   ws/workspace.josh | 4 ++++
-   1 file changed, 4 insertions(+)
+   ws/workspace.josh | 2 ++
+   1 file changed, 2 insertions(+)
    create mode 100644 ws/workspace.josh
 
   $ git log --graph --pretty=%s
@@ -129,7 +127,7 @@ Flushed credential cache
   remote: upstream: response body:
   remote:
   remote:
-  remote: Can't apply "mod workspace" (b78eb888451be077531b50794384c2faec025765)
+  remote: Can't apply "mod workspace" (2cc200a4df45d549ccfe751a88a410802a95eee7)
   remote: Invalid workspace:
   remote: ----
   remote:  --> 1:1
@@ -174,7 +172,7 @@ Flushed credential cache
   | * add subsub1
   * add workspace
 
-  $ bash ${TESTDIR}/destroy_test_env.sh
+  $ bash ${TESTDIR}/destroy_test_env.sh | sed '/^\.$/,$d'
   "real_repo.git" = [
       "::sub1/",
       "::sub1/subsub1/",
@@ -182,97 +180,3 @@ Flushed credential cache
       "::ws/",
       ":workspace=ws",
   ]
-  .
-  |-- josh
-  |   `-- cache
-  |       `-- 33
-  |           `-- sled
-  |               |-- blobs
-  |               |-- conf
-  |               `-- db
-  |-- mirror
-  |   |-- FETCH_HEAD
-  |   |-- HEAD
-  |   |-- config
-  |   |-- description
-  |   |-- info
-  |   |   `-- exclude
-  |   |-- objects
-  |   |   |-- 15
-  |   |   |   `-- 4448600af55384a18a4f683fea4c3d4cf5290e
-  |   |   |-- 1e
-  |   |   |   `-- a5cc01771cfa9087f346b7d812dfbe33c1e6b1
-  |   |   |-- 26
-  |   |   |   `-- cadcac11584c2c798ff38995ebd4d27490885a
-  |   |   |-- 2b
-  |   |   |   `-- 20b4f8abb6d70648e2573e2f798a18e0079f9e
-  |   |   |-- 37
-  |   |   |   `-- c79e64948d36bd1bb804e274ef5419bb44e602
-  |   |   |-- 3d
-  |   |   |   `-- 77ff51363c9825cc2a221fc0ba5a883a1a2c72
-  |   |   |-- 81
-  |   |   |   |-- c59c0666268c2ae7a0d39003e14eb951bb87e3
-  |   |   |   `-- cd4ba9bc0f79007940b528627c085f048ec516
-  |   |   |-- 88
-  |   |   |   `-- e9ef64b0c92e2881fb759e1cf774e75d398d4f
-  |   |   |-- 8e
-  |   |   |   `-- 4d581b934717eb1f52fcdf21e731e7d7899717
-  |   |   |-- 91
-  |   |   |   `-- 6a12fa6687633241c43db9a96277d6fd056870
-  |   |   |-- a0
-  |   |   |   `-- 24003ee1acc6bf70318a46e7b6df651b9dc246
-  |   |   |-- ad
-  |   |   |   `-- 24149d789e59d4b5f9ce41cda90110ca0f98b7
-  |   |   |-- b3
-  |   |   |   `-- dc01c39cba3251ec3a349fc585bd57ee4136f8
-  |   |   |-- e6
-  |   |   |   `-- 9de29bb2d1d6434b8b29ae775ad8c2e48c5391
-  |   |   |-- eb
-  |   |   |   `-- 6a31166c5bf0dbb65c82f89130976a12533ce6
-  |   |   |-- f7
-  |   |   |   `-- 99a2ffcfae170f01efea806ff109e5e702191a
-  |   |   |-- info
-  |   |   `-- pack
-  |   `-- refs
-  |       |-- heads
-  |       |-- josh
-  |       |   `-- upstream
-  |       |       `-- real_repo.git
-  |       |           |-- HEAD
-  |       |           `-- refs
-  |       |               `-- heads
-  |       |                   `-- master
-  |       `-- tags
-  `-- overlay
-      |-- HEAD
-      |-- config
-      |-- description
-      |-- info
-      |   `-- exclude
-      |-- objects
-      |   |-- 0a
-      |   |   `-- 3e20b963d30a7071105313fada241306df8695
-      |   |-- 31
-      |   |   `-- f15ce76ce6a453ecc90f5852e70babf3554707
-      |   |-- 41
-      |   |   `-- 3c883bf377b8a2b9ec80ba847a926f5d50e751
-      |   |-- 85
-      |   |   `-- ee20960c56619305e098b301d8253888b6ce5b
-      |   |-- 97
-      |   |   `-- 398140f110f4009f1fce46e15f9fc140d6908b
-      |   |-- b7
-      |   |   `-- 8eb888451be077531b50794384c2faec025765
-      |   |-- info
-      |   `-- pack
-      |       |-- pack-2302ca9b0ce6c35e391f3982aeb8b9f5523c31fc.idx
-      |       |-- pack-2302ca9b0ce6c35e391f3982aeb8b9f5523c31fc.pack
-      |       |-- pack-ce74dd83b99a7457a87150df6b5c3333afc2234f.idx
-      |       |-- pack-ce74dd83b99a7457a87150df6b5c3333afc2234f.pack
-      |       |-- pack-e231f17fe8a8638401e08a928fcf9c496574f964.idx
-      |       `-- pack-e231f17fe8a8638401e08a928fcf9c496574f964.pack
-      `-- refs
-          |-- heads
-          |-- namespaces
-          `-- tags
-  
-  50 directories, 42 files

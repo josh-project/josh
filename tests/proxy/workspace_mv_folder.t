@@ -71,8 +71,8 @@ Flushed credential cache
   $ git sync origin HEAD:refs/heads/master -o merge
   * HEAD -> refs/heads/master
   From http://localhost:8002/real_repo.git:workspace=ws
-   * branch            d91fa4981fe3546f44fa5a779ec6f69b20fdaa0f -> FETCH_HEAD
-  HEAD is now at d91fa49 Merge from :workspace=ws
+   * branch            96f445555f411f69d5615f79c96e554dc5294f28 -> FETCH_HEAD
+  HEAD is now at 96f4455 Merge from :workspace=ws
   Pushing to http://localhost:8002/real_repo.git:workspace=ws.git
   POST git-receive-pack (445 bytes)
   remote: josh-proxy: pre-receive hook        
@@ -80,8 +80,8 @@ Flushed credential cache
   remote: upstream: response body:        
   remote: 
   remote: To http://localhost:8001/real_repo.git        
-  remote:    5d605ce..0ebcca7  JOSH_PUSH -> master        
-  remote: REWRITE(1b46698f32d1d1db1eaeb34f8c9037778d65f3a9 -> d91fa4981fe3546f44fa5a779ec6f69b20fdaa0f)        
+  remote:    5d605ce..cc5b328  JOSH_PUSH -> master        
+  remote: REWRITE(1b46698f32d1d1db1eaeb34f8c9037778d65f3a9 -> 96f445555f411f69d5615f79c96e554dc5294f28)        
   updating local tracking ref 'refs/remotes/origin/master'
   
 
@@ -89,7 +89,7 @@ $ curl -s http://localhost:8002/flush
 Flushed credential cache
   $ git pull --rebase
   From http://localhost:8002/real_repo.git:workspace=ws
-   + 1b46698...d91fa49 master     -> origin/master  (forced update)
+     1b46698..96f4455  master     -> origin/master
   Already up to date.
 
   $ git-tree-pretty .
@@ -103,8 +103,8 @@ Flushed credential cache
   │       └── file1
   │           ┆  contents1
   └── workspace.josh
-      ┆  c = :/sub1
       ┆  a/b = :/sub2
+      ┆  c = :/sub1
 
   $ git log --graph --pretty=%s
   *   Merge from :workspace=ws
@@ -116,8 +116,8 @@ Flushed credential cache
   $ cd ${TESTTMP}/real_repo
   $ git pull --rebase
   From http://localhost:8001/real_repo
-     5d605ce..0ebcca7  master     -> origin/master
-  Updating 5d605ce..0ebcca7
+     5d605ce..cc5b328  master     -> origin/master
+  Updating 5d605ce..cc5b328
   Fast-forward
    ws/workspace.josh | 2 ++
    1 file changed, 2 insertions(+)
@@ -158,9 +158,6 @@ Flushed credential cache
 
   $ git sync
     refs/heads/master -> refs/heads/master
-  From http://localhost:8002/real_repo.git:workspace=ws
-   * branch            251b9a34c94c69defbebdfc716a7eff98df80b51 -> FETCH_HEAD
-  HEAD is now at 251b9a3 mod workspace
   Pushing to http://localhost:8002/real_repo.git:workspace=ws.git
   POST git-receive-pack (536 bytes)
   remote: josh-proxy: pre-receive hook        
@@ -168,16 +165,13 @@ Flushed credential cache
   remote: upstream: response body:        
   remote: 
   remote: To http://localhost:8001/real_repo.git        
-  remote:    0ebcca7..57d15ef  JOSH_PUSH -> master        
-  remote: REWRITE(5d8563b5319ef897a6aa971c0e4dd275a1139bf5 -> 251b9a34c94c69defbebdfc716a7eff98df80b51)        
+  remote:    cc5b328..7423387  JOSH_PUSH -> master        
   updating local tracking ref 'refs/remotes/origin/master'
   
 
 $ curl -s http://localhost:8002/flush
 Flushed credential cache
   $ git pull --rebase
-  From http://localhost:8002/real_repo.git:workspace=ws
-   + 5d8563b...251b9a3 master     -> origin/master  (forced update)
   Already up to date.
 
   $ git-tree-pretty .
@@ -191,8 +185,8 @@ Flushed credential cache
   │       └── file1
   │           ┆  contents1
   └── workspace.josh
-      ┆  c = :/sub1
       ┆  a/c = :/sub2
+      ┆  c = :/sub1
 
   $ git log --graph --pretty=%s
   * mod workspace
@@ -208,8 +202,8 @@ $ curl -s http://localhost:8002/flush
 Flushed credential cache
   $ git pull --rebase
   From http://localhost:8001/real_repo
-     0ebcca7..57d15ef  master     -> origin/master
-  Updating 0ebcca7..57d15ef
+     cc5b328..7423387  master     -> origin/master
+  Updating cc5b328..7423387
   Fast-forward
    ws/workspace.josh | 2 +-
    1 file changed, 1 insertion(+), 1 deletion(-)
@@ -228,8 +222,8 @@ Flushed credential cache
   │       ┆  contents1
   └── ws/
       └── workspace.josh
-          ┆  c = :/sub1
           ┆  a/c = :/sub2
+          ┆  c = :/sub1
   $ git log --graph --pretty=%s
   * mod workspace
   *   Merge from :workspace=ws
