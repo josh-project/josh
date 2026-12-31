@@ -44,7 +44,7 @@ jobs:
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
     # Keep the toolchain version in sync with rust-toolchain.toml.
     - name: Install Rust toolchain
-      uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # stable
+      uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # stable
       with:
         toolchain: "1.100.1"
     # josh compose (and with it the sccache-proxy sidecar the Linux jobs use)
