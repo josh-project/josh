@@ -102,8 +102,8 @@ Incremental fetch: another trivial-under-filter merge upstream must also be kept
 
   $ cd ${TESTTMP}/libs
   $ josh fetch
-  updated master (2fa5077..c2a3e28)
   new branch branch2
+  updated master (2fa5077..c2a3e28)
   Fetched from remote: origin
 
   $ git log --graph --pretty=%s origin/master

@@ -27,9 +27,9 @@ pub struct FetchArgs {
     pub rref: String,
 }
 
-/// Fetch unfiltered refs, apply projection filtering, and fetch the filtered
-/// refs through the namespace remote. Returns the ref updates reported by the
-/// final (namespaced) fetch; does not integrate anything into local branches.
+/// Fetch unfiltered refs, apply projection filtering, and update remote-tracking
+/// refs. Returns the resulting ref updates without integrating them into local
+/// branches.
 pub fn handle_fetch(
     args: &FetchArgs,
     transaction: &josh_core::cache::Transaction,
@@ -95,5 +95,8 @@ pub fn handle_fetch(
     )?;
 
     // Updates refs only; checkout is left to the caller.
-    remote_ops::apply_josh_filtering(transaction, filter, &args.remote, &default_branch)
+    let updates =
+        remote_ops::apply_josh_filtering(transaction, filter, &args.remote, &default_branch)?;
+    transaction.flush_mem_odb()?;
+    Ok(updates)
 }
