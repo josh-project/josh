@@ -213,8 +213,25 @@ the parent fallback.
   $ merge_explicit=$(josh compose list-jobs --all --arg baseline="${current}" --revision "${merge}" "${filter}")
   $ test "${merge_default}" = "${merge_explicit}"
   $ root=$(printf 'root\n' | git commit-tree "${parent}^{tree}")
-  $ josh compose list-jobs --all --revision "${root}" "${filter}" >/dev/null 2>&1
-  [1]
+  $ josh compose list-jobs --all --revision "${root}" "${filter}" 2>warning
+  4b825dc642cb6eb9a060e54bf8d69288fbee4904
+  $ grep -o 'whole view is empty' warning
+  whole view is empty
+  $ grep -o 'has no parent 1' warning
+  has no parent 1
+  $ josh compose graph --revision "${root}" "${filter}" 2>warning
+  direction: down
+  job_4b825dc642cb6eb9a060e54bf8d69288fbee4904: "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+  $ grep -o 'whole view is empty' warning
+  whole view is empty
+  $ josh compose list-images --all --revision "${root}" "${filter}" 2>warning
+  $ grep -o 'whole view is empty' warning
+  whole view is empty
+  $ PATH="${PWD}/bin:${PATH}" josh compose run --backend docker --revision "${root}" "${filter}" >output 2>warning
+  $ grep -o 'whole view is empty' warning
+  whole view is empty
+  $ grep -o 'Done (orchestrator)' warning
+  Done (orchestrator)
 
   $ josh compose list-jobs --all --arg baseline="${explicit}" --revision "${root}" "${filter}" >/dev/null
 

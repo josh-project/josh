@@ -175,8 +175,14 @@ is parsed; currently `VALUE` must be a Git single-revision expression. Names
 are ordinary bindings; `input` is reserved, and duplicates are rejected.
 Missing, malformed, ranged, ambiguous, and non-commit revision values fail
 command setup even when the filter does not reference that argument. A
-fallback means only that the named argument was not supplied: an invalid
-supplied argument or a missing selected parent is an error.
+fallback means only that the named argument was not supplied; an invalid
+supplied argument remains an error.
+
+An unresolvable expression makes the **whole workspace view empty**, including when it
+appears in a stored or workspace definition. Compose prints a warning with the input and
+resolution failure during preparation, then plans or runs the empty workspace. This matches
+[normal history filtering](../reference/filters.md#unresolvable-revision-expressions).
+A missing selected parent or undefined binding does not trigger another fallback.
 
 Object expressions are not text or environment-variable substitution and
 never evaluate shell input. Repository ref names enter committed filters only

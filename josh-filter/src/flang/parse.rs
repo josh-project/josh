@@ -37,6 +37,25 @@ pub trait ObjectResolver {
     ) -> anyhow::Result<Option<gix_hash::ObjectId>>;
 }
 
+/// A syntactically valid object expression whose selected revision is unavailable.
+///
+/// Forward filtering and compose treat this as an empty whole view with a diagnostic.
+/// Reverse filtering propagates it to avoid silently discarding edits.
+#[derive(Debug)]
+pub struct UnresolvedObjectExpression(anyhow::Error);
+
+impl std::fmt::Display for UnresolvedObjectExpression {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&self.0, f)
+    }
+}
+
+impl std::error::Error for UnresolvedObjectExpression {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.0.source()
+    }
+}
+
 #[derive(Clone, Copy)]
 struct ParserContext<'a> {
     resolver: Option<&'a dyn ObjectResolver>,
@@ -107,41 +126,46 @@ fn parse_object_value(
                 ));
             }
 
-            let resolve = |kind: ObjectKind, revision: &str, name: Option<&str>| {
-                resolver
-                    .resolve(kind, revision)
+            let resolved = (|| {
+                let resolve = |kind: ObjectKind, revision: &str, name: Option<&str>| {
+                    resolver
+                        .resolve(kind, revision)
+                        .with_context(|| {
+                            let selected = name.unwrap_or("input");
+                            format!(
+                                "failed to resolve object expression `{expression}` using `{selected}`"
+                            )
+                        })?
+                        .ok_or_else(|| {
+                            anyhow!(
+                                "object expression `{expression}` references undefined revision variable `{}`",
+                                name.unwrap_or("input")
+                            )
+                        })
+                };
+
+                match resolver
+                    .resolve(primary_kind, primary_revision)
                     .with_context(|| {
-                        let selected = name.unwrap_or("input");
+                        let selected = primary_name.unwrap_or("input");
                         format!(
                             "failed to resolve object expression `{expression}` using `{selected}`"
                         )
-                    })?
-                    .ok_or_else(|| {
-                        anyhow!(
-                            "object expression `{expression}` references undefined revision variable `{}`",
-                            name.unwrap_or("input")
-                        )
-                    })
-            };
-
-            match resolver
-                .resolve(primary_kind, primary_revision)
-                .with_context(|| {
-                    let selected = primary_name.unwrap_or("input");
-                    format!("failed to resolve object expression `{expression}` using `{selected}`")
-                })? {
-                Some(oid) => Ok(oid),
-                None => {
-                    if let Some((kind, revision, name)) = arms.get(1).copied() {
-                        resolve(kind, revision, name)
-                    } else {
-                        Err(anyhow!(
-                            "object expression `{expression}` references undefined revision variable `{}`",
-                            primary_name.unwrap_or("input")
-                        ))
+                    })? {
+                    Some(oid) => Ok(oid),
+                    None => {
+                        if let Some((kind, revision, name)) = arms.get(1).copied() {
+                            resolve(kind, revision, name)
+                        } else {
+                            Err(anyhow!(
+                                "object expression `{expression}` references undefined revision variable `{}`",
+                                primary_name.unwrap_or("input")
+                            ))
+                        }
                     }
                 }
-            }
+            })();
+            resolved.map_err(|error| anyhow::Error::new(UnresolvedObjectExpression(error)))
         }
         rule => Err(anyhow!("expected object value, found {rule:?}")),
     }
@@ -850,10 +874,13 @@ mod tests {
             return;
         }
         let resolver = FakeResolver::new(Baseline::Invalid);
-        let error = parse_with_resolver(":$.={#baseline|#^}", &resolver)
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("failed to resolve object expression"));
+        let error = parse_with_resolver(":$.={#baseline|#^}", &resolver).unwrap_err();
+        assert!(error.is::<UnresolvedObjectExpression>());
+        assert!(
+            error
+                .to_string()
+                .contains("failed to resolve object expression")
+        );
         assert_eq!(
             resolver.calls.into_inner(),
             vec![(ObjectKind::Tree, "baseline".to_owned())]
@@ -866,12 +893,16 @@ mod tests {
             return;
         }
         let resolver = FakeResolver::new(Baseline::Unset);
-        let undefined = parse_with_resolver(":$.={#baseline}", &resolver)
-            .unwrap_err()
-            .to_string();
-        assert!(undefined.contains("undefined revision variable `baseline`"));
+        let undefined = parse_with_resolver(":$.={#baseline}", &resolver).unwrap_err();
+        assert!(undefined.is::<UnresolvedObjectExpression>());
+        assert!(
+            undefined
+                .to_string()
+                .contains("undefined revision variable `baseline`")
+        );
 
         let fallback = parse_with_resolver(":$.={#baseline|#^9}", &resolver).unwrap_err();
+        assert!(fallback.is::<UnresolvedObjectExpression>());
         let fallback = format!("{fallback:#}");
         assert!(fallback.contains("missing parent"));
         assert!(fallback.contains("`input`"));
