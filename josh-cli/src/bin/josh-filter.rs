@@ -534,6 +534,18 @@ fn run_filter(args: Vec<String>) -> anyhow::Result<i32> {
     if let Some(error) = errors.into_iter().next() {
         return Err(error.1);
     }
+    for (name, oid) in &refs {
+        let commit_id = josh_core::objects::peel_to_commit(transaction.odb(), *oid)?;
+        let tree = josh_core::objects::CommitData::read(transaction.odb(), commit_id)?.tree_id()?;
+        if let Some(warning) = josh_core::filter::compute_revision_warning(
+            &transaction,
+            filterobj,
+            tree,
+            Some(commit_id),
+        ) {
+            eprintln!("Warning: {name} ({commit_id}): {warning}");
+        }
+    }
     if !revspec_mode {
         let input_ref = input_ref.as_deref().expect("single-ref mode has an input");
         for item in &mut updated_refs {

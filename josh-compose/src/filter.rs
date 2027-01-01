@@ -98,26 +98,42 @@ pub fn prepare_workspace(
     let arguments = resolve_argument_bindings(transaction, bindings)?;
     let resolver = josh_core::filter::RevisionObjectResolver::new(transaction, source_commit)
         .with_bindings(&arguments);
-    let parsed_filter = josh_filter::parse_with_resolver(filter_spec, &resolver)
-        .with_context(|| format!("failed to parse filter: {filter_spec:?}"))?;
-    let source_tree = josh_core::objects::CommitData::read(transaction.odb(), source_commit)
-        .context("compose input is not a commit")?
-        .tree_id()?;
-    let parser = |definition: &str| josh_filter::parse_with_resolver(definition, &resolver);
-    let user_filter = josh_core::filter::resolve_repository_filters(
-        transaction,
-        parsed_filter,
-        source_tree,
-        &parser,
-    )
-    .context("failed to resolve repository-backed compose filters")?;
+    let resolved = (|| {
+        let parsed_filter = josh_filter::parse_with_resolver(filter_spec, &resolver)
+            .with_context(|| format!("failed to parse filter: {filter_spec:?}"))?;
+        let source_tree = josh_core::objects::CommitData::read(transaction.odb(), source_commit)
+            .context("compose input is not a commit")?
+            .tree_id()?;
+        let parser = |definition: &str| josh_filter::parse_with_resolver(definition, &resolver);
+        josh_core::filter::resolve_repository_filters(
+            transaction,
+            parsed_filter,
+            source_tree,
+            &parser,
+        )
+        .context("failed to resolve repository-backed compose filters")
+    })();
+    let user_filter = match resolved {
+        Ok(filter) => filter,
+        Err(error) => {
+            let Some(warning) = josh_core::filter::unresolved_revision_warning(&error) else {
+                return Err(error);
+            };
+            eprintln!("Warning: {input_ref} ({source_commit}): {warning}");
+            josh_core::filter::Filter::new().empty()
+        }
+    };
     let filter = josh_core::filter::Filter::new().squash().chain(user_filter);
 
     let filtered_commit = josh_core::filter_commit(transaction, filter, source_commit)
         .context("failed to apply filter")?;
-    let ws_tree = josh_core::objects::CommitData::read(transaction.odb(), filtered_commit)
-        .context("filtered result is not a commit")?
-        .tree_id()?;
+    let ws_tree = if filtered_commit.is_null() {
+        josh_core::filter::tree::empty_id()
+    } else {
+        josh_core::objects::CommitData::read(transaction.odb(), filtered_commit)
+            .context("filtered result is not a commit")?
+            .tree_id()?
+    };
     let safe_name = josh_core::filter::as_tree(transaction, filter)
         .context("failed to compute filter id")?
         .to_string();
@@ -346,6 +362,53 @@ mod tests {
             assert!(error.contains(revspec));
         }
     }
+    #[test]
+    fn preparation_empties_the_whole_unresolvable_view() {
+        if !josh_filter::experimental_features_enabled() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let repo = gix::init_bare(dir.path()).unwrap();
+        let source_tree = build_tree(
+            &repo,
+            &[
+                ("sibling", "otherwise selected"),
+                ("defs/context.josh", ":$.={#^}\n"),
+                ("ws/workspace.josh", ":$.={#^}\n"),
+            ],
+        );
+        let root = commit(&repo, source_tree, &[]);
+        let transaction = transaction(&repo);
+        let child = commit(&repo, source_tree, &[root]);
+        for (input, spec) in [
+            (root, ":$.={#^}"),
+            (child, ":$.={#^2}"),
+            (root, ":$.={#missing}"),
+            (root, ":$.={#missing|#^}"),
+            (root, ":[::sibling,:+defs/context]"),
+            (root, ":exclude[:workspace=ws]"),
+            (root, ":exclude[:+defs/context]"),
+            (root, ":subtract[:/,:+defs/context]"),
+            (root, ":+defs/context:$revived=\"must not appear\""),
+            (root, ":rev(=={@^}::sibling)"),
+        ] {
+            for _ in 0..2 {
+                let (tree, _) =
+                    prepare_workspace(&transaction, spec, &input.to_string(), &[]).unwrap();
+                assert_eq!(tree, josh_core::filter::tree::empty_id(), "{spec}");
+            }
+        }
+        assert!(prepare_workspace(&transaction, ":[", &root.to_string(), &[]).is_err());
+        let graph = crate::load_plan(
+            &transaction,
+            ":exclude[:workspace=ws]",
+            &root.to_string(),
+            &[],
+        )
+        .unwrap();
+        assert_eq!(graph.root().ws_tree, josh_core::filter::tree::empty_id());
+    }
+
     #[test]
     fn preparation_resolves_outer_and_stored_expressions() {
         if !josh_filter::experimental_features_enabled() {

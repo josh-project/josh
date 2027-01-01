@@ -14,6 +14,7 @@ pub use josh_filter::filter::index;
 pub use josh_filter::filter::reachable_roots;
 pub use josh_filter::filter::sequence_number;
 pub use josh_filter::filter::squash_to_rev;
+use josh_filter::flang::parse::UnresolvedObjectExpression;
 pub use josh_filter::flang::parse::{ObjectKind, ObjectResolver, parse};
 pub use josh_filter::opt;
 pub use josh_filter::opt::invert;
@@ -379,24 +380,20 @@ fn get_workspace(
     input_commit: Option<gix_hash::ObjectId>,
     reader: &tree::TreeReader,
     path: &Path,
-) -> Filter {
-    let wsj_file = Filter::new().file("workspace.josh");
+) -> anyhow::Result<Filter> {
+    let definition = get_filter(
+        transaction,
+        odb,
+        tree,
+        input_commit,
+        reader,
+        &path.join("workspace.josh"),
+    )?;
     let base = to_filter(Op::Subdir(path.to_owned()));
-    let wsj_file = base.chain(wsj_file);
-    compose(&[
-        wsj_file,
-        compose(&[
-            get_filter(
-                transaction,
-                odb,
-                tree,
-                input_commit,
-                reader,
-                &path.join("workspace.josh"),
-            ),
-            base,
-        ]),
-    ])
+    Ok(compose(&[
+        base.chain(Filter::new().file("workspace.josh")),
+        compose(&[definition, base]),
+    ]))
 }
 
 fn get_stored(
@@ -406,38 +403,87 @@ fn get_stored(
     input_commit: Option<gix_hash::ObjectId>,
     reader: &tree::TreeReader,
     path: &Path,
-) -> Filter {
+) -> anyhow::Result<Filter> {
     let stored_path = path.with_added_extension("josh");
-    let sj_file = Filter::new().file(stored_path.clone());
-    compose(&[
-        sj_file,
-        get_filter(transaction, odb, tree, input_commit, reader, &stored_path),
-    ])
+    let definition = get_filter(transaction, odb, tree, input_commit, reader, &stored_path)?;
+    Ok(compose(&[Filter::new().file(stored_path), definition]))
 }
 
 fn get_starlark(
     transaction: &cache::Transaction,
     odb: &josh_memodb::Odb,
     tree: gix_hash::ObjectId,
+    input_commit: Option<gix_hash::ObjectId>,
     reader: &tree::TreeReader,
     path: &Path,
     subfilter: Filter,
-) -> Filter {
+) -> anyhow::Result<Filter> {
     let star_path = path.with_added_extension("star");
     let script = tree::get_blob_at(transaction, odb, reader, &star_path);
     let filtered_tree = match apply(transaction, subfilter, Rewrite::from_tree(tree)) {
         Ok(rw) => rw.tree_id(),
-        Err(_) => return to_filter(Op::Empty),
+        Err(error) if is_unresolved_revision(&error) => return Err(error),
+        Err(_) => return Ok(to_filter(Op::Empty)),
     };
     match josh_starlark::evaluate(&script, filtered_tree, odb) {
-        Ok(f) => {
-            let star_file = Filter::new().file(star_path);
-            compose(&[star_file, subfilter, f])
-        }
+        Ok(f) => legalize_stored(
+            transaction,
+            odb,
+            compose(&[Filter::new().file(star_path), subfilter, f]),
+            tree,
+            input_commit,
+            reader,
+        ),
         Err(e) => {
             tracing::trace!("starlark evaluation failed: {}", e);
-            to_filter(Op::Empty)
+            Ok(to_filter(Op::Empty))
         }
+    }
+}
+
+fn is_unresolved_revision(error: &anyhow::Error) -> bool {
+    error
+        .chain()
+        .any(|cause| cause.is::<UnresolvedObjectExpression>())
+}
+
+/// Describe an unresolved revision without treating other filter errors as empty views.
+pub fn unresolved_revision_warning(error: &anyhow::Error) -> Option<String> {
+    is_unresolved_revision(error)
+        .then(|| format!("Unresolvable revision expression; the whole view is empty: {error:#}"))
+}
+
+/// Diagnose the selected input, not every ancestor visited while filtering history.
+pub fn compute_revision_warning(
+    transaction: &cache::Transaction,
+    filter: Filter,
+    tree: gix_hash::ObjectId,
+    input_commit: Option<gix_hash::ObjectId>,
+) -> Option<String> {
+    if !needs_legalization(filter) {
+        return None;
+    }
+    let resolved = tree::read_tree(transaction, transaction.odb(), tree).and_then(|reader| {
+        legalize_stored(
+            transaction,
+            transaction.odb(),
+            filter,
+            tree,
+            input_commit,
+            &reader,
+        )
+    });
+    resolved
+        .err()
+        .and_then(|error| unresolved_revision_warning(&error))
+}
+
+/// Preserve legacy tolerance of invalid definitions, but never turn an unresolved revision
+/// into a local empty filter: enclosing exclusions and compositions must see the failure.
+fn tolerate_definition_error(result: anyhow::Result<Filter>) -> anyhow::Result<Filter> {
+    match result {
+        Err(error) if !is_unresolved_revision(&error) => Ok(to_filter(Op::Empty)),
+        result => result,
     }
 }
 
@@ -448,21 +494,19 @@ fn get_filter(
     input_commit: Option<gix_hash::ObjectId>,
     reader: &tree::TreeReader,
     path: &Path,
-) -> Filter {
+) -> anyhow::Result<Filter> {
     let ws_path = normalize_path(path);
     let ws_id = match tree::get_path_entry_at(transaction, odb, reader, &ws_path) {
         Ok(Some(entry)) => entry.oid,
-        _ => {
-            return to_filter(Op::Empty);
-        }
+        _ => return Ok(to_filter(Op::Empty)),
     };
     if let Some(f) = transaction.memo().workspaces.get(&ws_id) {
-        return f;
+        return Ok(f);
     }
 
     let cache_key = (ws_id, tree, input_commit);
     if let Some(f) = transaction.memo().contextual_workspaces.get(&cache_key) {
-        return f;
+        return Ok(f);
     }
 
     let ws_blob = tree::blob_text(odb, ws_id);
@@ -474,13 +518,20 @@ fn get_filter(
         (Ok(f), _) => f,
         (Err(_), Some(input_commit)) => {
             let resolver = RevisionObjectResolver::new(transaction, input_commit);
-            josh_filter::parse_with_resolver(&ws_blob, &resolver)
-                .unwrap_or_else(|_| to_filter(Op::Empty))
+            tolerate_definition_error(josh_filter::parse_with_resolver(&ws_blob, &resolver))
+                .with_context(|| format!("failed to resolve definition `{}`", ws_path.display()))?
         }
         (Err(_), None) => to_filter(Op::Empty),
     };
-    let f = legalize_stored(transaction, odb, f, tree, input_commit, reader)
-        .unwrap_or_else(|_| to_filter(Op::Empty));
+    let f = tolerate_definition_error(legalize_stored(
+        transaction,
+        odb,
+        f,
+        tree,
+        input_commit,
+        reader,
+    ))
+    .with_context(|| format!("failed to resolve definition `{}`", ws_path.display()))?;
     let f = if invert(f).is_ok() {
         f
     } else {
@@ -495,7 +546,7 @@ fn get_filter(
             .contextual_workspaces
             .insert(cache_key, f);
     }
-    f
+    Ok(f)
 }
 
 fn check_filter_predicate(filter: Filter, predicate: &impl Fn(&Op) -> bool) -> bool {
@@ -823,7 +874,42 @@ pub fn apply_to_commit2(
     commit_id: gix_hash::ObjectId,
     transaction: &cache::Transaction,
 ) -> anyhow::Result<Option<gix_hash::ObjectId>> {
+    match apply_to_commit_inner(filter, commit_id, transaction) {
+        Err(error) if is_unresolved_revision(&error) => {
+            if let Some(filtered) = transaction.get(filter, commit_id)? {
+                return Ok(Some(filtered));
+            }
+            let commit = objects::CommitData::read(transaction.odb(), commit_id)?;
+            let parents = commit
+                .parent_ids()
+                .map(|parent| transaction.get(filter, parent))
+                .collect::<anyhow::Result<Option<Vec<_>>>>()?;
+            let parents = some_or!(parents, { return Ok(None) });
+            Some(history::create_filtered_commit(
+                &commit,
+                parents,
+                Rewrite::from_commit_data(&commit)?.with_tree(tree::empty_id()),
+                transaction,
+                filter,
+            ))
+            .transpose()
+        }
+        result => result,
+    }
+}
+
+fn apply_to_commit_inner(
+    filter: Filter,
+    commit_id: gix_hash::ObjectId,
+    transaction: &cache::Transaction,
+) -> anyhow::Result<Option<gix_hash::ObjectId>> {
     let op = peel_op(filter);
+    let contextual = check_filter_predicate(filter, &|op| {
+        matches!(
+            op,
+            Op::Workspace(_) | Op::Stored(_) | Op::Starlark(_, _) | Op::Rev(_) | Op::Hook(_)
+        )
+    });
 
     if filter == Filter::new() {
         return Ok(Some(commit_id));
@@ -840,11 +926,12 @@ pub fn apply_to_commit2(
                 if current_oid == gix_hash::ObjectId::null(gix_hash::Kind::Sha1) {
                     break;
                 }
-                let r = some_or!(apply_to_commit2(f, current_oid, transaction)?, {
+                let r = some_or!(apply_to_commit_inner(f, current_oid, transaction)?, {
                     return Ok(None);
                 });
                 current_oid = r;
             }
+            transaction.insert(filter, commit_id, current_oid, false)?;
             return Ok(Some(current_oid));
         }
         Op::Squash => {
@@ -868,12 +955,12 @@ pub fn apply_to_commit2(
             transaction.insert(filter, commit_id, new_oid, false)?;
             return Ok(Some(new_oid));
         }
-        _ => {
+        _ if !contextual => {
             if let Some(oid) = transaction.get(filter, commit_id)? {
                 return Ok(Some(oid));
             }
-            // Continue to process the filter if not cached
         }
+        _ => {}
     };
 
     let odb = transaction.odb();
@@ -883,6 +970,32 @@ pub fn apply_to_commit2(
     // fresh objects into the store before a later read aborts the walk, and the partial
     // write would change the next flush's pack.
     odb.read_header(commit.tree_id()?)?;
+
+    if contextual {
+        let resolve = |input: &objects::CommitData| {
+            let tree = input.tree_id()?;
+            let reader = tree::read_tree(transaction, odb, tree)?;
+            legalize_stored(transaction, odb, filter, tree, Some(input.id()), &reader)
+        };
+        // Resolve before looking up the commit cache: a cached empty whole view must still
+        // propagate failure when this filter is later used as one step of a larger view.
+        let commit_filter = resolve(&commit)?;
+        if let Some(oid) = transaction.get(filter, commit_id)? {
+            return Ok(Some(oid));
+        }
+        let parent_filters = commit
+            .parent_ids()
+            .map(|parent| {
+                let input = objects::CommitData::read(odb, parent)?;
+                let resolved = match resolve(&input) {
+                    Err(error) if is_unresolved_revision(&error) => to_filter(Op::Empty),
+                    result => result?,
+                };
+                Ok((parent, resolved))
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        return per_rev_filter(transaction, &commit, filter, commit_filter, parent_filters);
+    }
 
     let rewrite_data = match &op {
         Op::Prune => {
@@ -958,101 +1071,6 @@ pub fn apply_to_commit2(
             ))
             .transpose();
         }
-        Op::Workspace(ws_path) => {
-            // The get_* helpers return a bare Filter and would fold an unreadable tree to
-            // Op::Empty, so bad input must error here; every probe below shares the read.
-            let tree = commit.tree_id()?;
-            let tree_reader = tree::read_tree(transaction, odb, tree)?;
-            if let Some((redirect, _)) =
-                resolve_workspace_redirect(transaction, odb, &tree_reader, ws_path)
-            {
-                if let Some(r) = apply_to_commit2(redirect, commit_id, transaction)? {
-                    transaction.insert(filter, commit.id(), r, true)?;
-                    return Ok(Some(r));
-                } else {
-                    return Ok(None);
-                }
-            }
-
-            let commit_filter = get_workspace(
-                transaction,
-                odb,
-                tree,
-                Some(commit.id()),
-                &tree_reader,
-                ws_path,
-            );
-
-            let parent_filters = commit
-                .parent_ids()
-                .map(|parent| {
-                    let tree_id = git::read_tree_id(odb, parent)?;
-                    let reader = tree::read_tree(transaction, odb, tree_id)?;
-                    let pcw =
-                        get_workspace(transaction, odb, tree_id, Some(parent), &reader, ws_path);
-                    Ok((parent, pcw))
-                })
-                .collect::<anyhow::Result<Vec<_>>>()?;
-
-            return per_rev_filter(transaction, &commit, filter, commit_filter, parent_filters);
-        }
-        Op::Stored(s_path) => {
-            let tree = commit.tree_id()?;
-            let tree_reader = tree::read_tree(transaction, odb, tree)?;
-            let commit_filter = get_stored(
-                transaction,
-                odb,
-                tree,
-                Some(commit.id()),
-                &tree_reader,
-                s_path,
-            );
-
-            let parent_filters = commit
-                .parent_ids()
-                .map(|parent| {
-                    let tree_id = git::read_tree_id(odb, parent)?;
-                    let reader = tree::read_tree(transaction, odb, tree_id)?;
-                    let pcs = get_stored(transaction, odb, tree_id, Some(parent), &reader, s_path);
-                    Ok((parent, pcs))
-                })
-                .collect::<anyhow::Result<Vec<_>>>()?;
-
-            return per_rev_filter(transaction, &commit, filter, commit_filter, parent_filters);
-        }
-        Op::Starlark(s_path, s_subfilter) => {
-            check_experimental_features_enabled("Starlark filter")?;
-            let tree = commit.tree_id()?;
-            let tree_reader = tree::read_tree(transaction, odb, tree)?;
-            let commit_filter =
-                get_starlark(transaction, odb, tree, &tree_reader, s_path, *s_subfilter);
-
-            let parent_filters = commit
-                .parent_ids()
-                .map(|parent| {
-                    let tree_id = git::read_tree_id(odb, parent)?;
-                    let reader = tree::read_tree(transaction, odb, tree_id)?;
-                    let pcs =
-                        get_starlark(transaction, odb, tree_id, &reader, s_path, *s_subfilter);
-                    Ok((parent, pcs))
-                })
-                .collect::<anyhow::Result<Vec<_>>>()?;
-
-            return per_rev_filter(transaction, &commit, filter, commit_filter, parent_filters);
-        }
-        Op::Rev(filters) => {
-            let commit_filter = get_rev_filter(transaction, commit.id(), filters)?;
-
-            let parent_filters = commit
-                .parent_ids()
-                .map(|parent| {
-                    let pcw = get_rev_filter(transaction, parent, filters)?;
-                    Ok((parent, pcw))
-                })
-                .collect::<anyhow::Result<Vec<_>>>()?;
-
-            return per_rev_filter(transaction, &commit, filter, commit_filter, parent_filters);
-        }
         Op::Fold => {
             let filtered_parent_ids = commit
                 .parent_ids()
@@ -1073,19 +1091,6 @@ pub fn apply_to_commit2(
             }
 
             Rewrite::from_commit_data(&commit)?.with_tree(filtered_tree)
-        }
-        Op::Hook(hook) => {
-            let commit_filter = transaction.lookup_filter_hook(hook, commit.id())?;
-
-            let parent_filters = commit
-                .parent_ids()
-                .map(|parent| {
-                    let pcw = transaction.lookup_filter_hook(hook, parent)?;
-                    Ok((parent, pcw))
-                })
-                .collect::<anyhow::Result<Vec<_>>>()?;
-
-            return per_rev_filter(transaction, &commit, filter, commit_filter, parent_filters);
         }
         Op::Unapply(..) => apply(transaction, filter, Rewrite::from_commit_data(&commit)?)?,
 
@@ -1397,7 +1402,7 @@ fn apply_impl(
             let tree_reader = tree::read_tree(transaction, odb, tree)?;
             let input_commit =
                 (x.commit != gix_hash::ObjectId::null(gix_hash::Kind::Sha1)).then_some(x.commit);
-            let f = get_workspace(transaction, odb, tree, input_commit, &tree_reader, path);
+            let f = get_workspace(transaction, odb, tree, input_commit, &tree_reader, path)?;
             apply_impl(transaction, odb, f, x)
         }
         Op::Stored(path) => {
@@ -1405,13 +1410,30 @@ fn apply_impl(
             let tree_reader = tree::read_tree(transaction, odb, tree)?;
             let input_commit =
                 (x.commit != gix_hash::ObjectId::null(gix_hash::Kind::Sha1)).then_some(x.commit);
-            let f = get_stored(transaction, odb, tree, input_commit, &tree_reader, path);
+            let f = get_stored(transaction, odb, tree, input_commit, &tree_reader, path)?;
             apply_impl(transaction, odb, f, x)
         }
         Op::Starlark(path, subfilter) => {
             let tree = x.tree_id();
             let tree_reader = tree::read_tree(transaction, odb, tree)?;
-            let f = get_starlark(transaction, odb, tree, &tree_reader, path, *subfilter);
+            let input_commit = (!x.commit.is_null()).then_some(x.commit);
+            let subfilter = legalize_stored(
+                transaction,
+                odb,
+                *subfilter,
+                tree,
+                input_commit,
+                &tree_reader,
+            )?;
+            let f = get_starlark(
+                transaction,
+                odb,
+                tree,
+                input_commit,
+                &tree_reader,
+                path,
+                subfilter,
+            )?;
             apply_impl(transaction, odb, f, x)
         }
         Op::TreeId(path, subfilter) => {
@@ -1694,7 +1716,7 @@ fn unapply_per_rev_filter(
                 parent_commit,
                 &tree_reader,
                 Path::new("workspace.josh"),
-            );
+            )?;
             let original_workspace = get_filter(
                 transaction,
                 odb,
@@ -1702,7 +1724,7 @@ fn unapply_per_rev_filter(
                 parent_commit,
                 &parent_reader,
                 &path.join("workspace.josh"),
-            );
+            )?;
 
             let root = to_filter(Op::Subdir(path.to_owned()));
             let wsj_file = to_filter(Op::File(
@@ -1732,7 +1754,7 @@ fn unapply_per_rev_filter(
                 parent_commit,
                 &tree_reader,
                 &stored_path,
-            );
+            )?;
             let original_stored = get_filter(
                 transaction,
                 odb,
@@ -1740,7 +1762,7 @@ fn unapply_per_rev_filter(
                 parent_commit,
                 &parent_reader,
                 &stored_path,
-            );
+            )?;
 
             let sj_file = Filter::new().file(stored_path.clone());
             let filter = compose(&[sj_file, stored]);
@@ -1757,15 +1779,24 @@ fn unapply_per_rev_filter(
             let odb = transaction.odb();
             let tree_reader = tree::read_tree(transaction, odb, tree)?;
             let parent_reader = tree::read_tree(transaction, odb, parent_tree)?;
-            let filter = get_starlark(transaction, odb, tree, &tree_reader, path, *subfilter);
+            let filter = get_starlark(
+                transaction,
+                odb,
+                tree,
+                parent_commit,
+                &tree_reader,
+                path,
+                *subfilter,
+            )?;
             let original_filter = get_starlark(
                 transaction,
                 odb,
                 parent_tree,
+                parent_commit,
                 &parent_reader,
                 path,
                 *subfilter,
-            );
+            )?;
             Ok(Some(reverse_strip_overlay(
                 transaction,
                 filter,
@@ -1789,6 +1820,9 @@ pub fn compute_warnings(
     tree: gix_hash::ObjectId,
     input_commit: Option<gix_hash::ObjectId>,
 ) -> Vec<String> {
+    if let Some(warning) = compute_revision_warning(transaction, filter, tree, input_commit) {
+        return vec![warning];
+    }
     let mut warnings = Vec::new();
     let mut filter = filter;
 
@@ -1950,12 +1984,29 @@ fn legalize_selector(
 fn needs_legalization(f: Filter) -> bool {
     match to_op(f) {
         Op::Insert(_, InsertContent::Oid(_)) => true,
-        Op::Stored(_) | Op::Starlark(_, _) => true,
+        Op::Stored(_) | Op::Workspace(_) | Op::Starlark(_, _) | Op::Rev(_) | Op::Hook(_) => true,
         Op::Compose(filters) | Op::Chain(filters) => filters.iter().any(|&f| needs_legalization(f)),
         Op::Subtract(a, b) => needs_legalization(a) || needs_legalization(b),
-        Op::Exclude(f) | Op::Select(f) | Op::Pin(f) | Op::TreeId(_, f) => needs_legalization(f),
+        Op::Exclude(f) | Op::Select(f) | Op::Pin(f) | Op::TreeId(_, f) | Op::Unapply(_, f) => {
+            needs_legalization(f)
+        }
         Op::Meta(_, f) => needs_legalization(f),
         _ => false,
+    }
+}
+
+#[derive(Debug)]
+struct CachedResolutionError(std::sync::Arc<anyhow::Error>);
+
+impl std::fmt::Display for CachedResolutionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("filter resolution failed")
+    }
+}
+
+impl std::error::Error for CachedResolutionError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.0.as_ref().as_ref())
     }
 }
 
@@ -1972,89 +2023,114 @@ fn legalize_stored(
     }
 
     let cache_key = (f, tree, input_commit);
-    if let Some(f) = t.memo().legalize.get(&cache_key) {
-        return Ok(f);
+    if let Some(resolved) = t.memo().legalize.get(&cache_key) {
+        return resolved.map_err(|error| anyhow::Error::new(CachedResolutionError(error)));
     }
 
-    // Break cycles while repository-backed filters recursively legalize one another.
-    t.memo().legalize.insert(cache_key, Filter::new().empty());
+    // Break recursive cycles with empty output, then replace this with the completed result.
+    t.memo()
+        .legalize
+        .insert(cache_key, Ok(Filter::new().empty()));
 
-    let r = match to_op(f) {
-        Op::Compose(f) => {
-            let f = f
-                .into_iter()
-                .map(|f| legalize_stored(t, odb, f, tree, input_commit, reader))
-                .collect::<anyhow::Result<Vec<_>>>()?;
-            to_filter(Op::Compose(f))
-        }
-        Op::Chain(filters) => {
-            let mut result = Vec::with_capacity(filters.len());
-            let mut current_tree = tree;
-            for (i, filter) in filters.iter().enumerate() {
-                // Chain steps past the first run against freshly applied intermediate
-                // trees; those need their own read+parse (the caller's parse only covers
-                // `tree`).
-                let legalized = if current_tree == tree {
-                    legalize_stored(t, odb, *filter, tree, input_commit, reader)?
+    let resolved = (|| -> anyhow::Result<Filter> {
+        Ok(match to_op(f) {
+            Op::Compose(filters) => to_filter(Op::Compose(
+                filters
+                    .into_iter()
+                    .map(|f| legalize_stored(t, odb, f, tree, input_commit, reader))
+                    .collect::<anyhow::Result<Vec<_>>>()?,
+            )),
+            Op::Chain(filters) => {
+                let mut result = Vec::with_capacity(filters.len());
+                let mut current_tree = tree;
+                for (i, filter) in filters.iter().enumerate() {
+                    let legalized = if current_tree == tree {
+                        legalize_stored(t, odb, *filter, tree, input_commit, reader)?
+                    } else {
+                        let current_reader = tree::read_tree(t, odb, current_tree)?;
+                        legalize_stored(
+                            t,
+                            odb,
+                            *filter,
+                            current_tree,
+                            input_commit,
+                            &current_reader,
+                        )?
+                    };
+                    result.push(legalized);
+                    if filters[i + 1..].iter().any(|&f| needs_legalization(f)) {
+                        current_tree = apply(t, legalized, Rewrite::from_tree(current_tree))?.tree;
+                    }
+                }
+                to_filter(Op::Chain(result))
+            }
+            Op::Subtract(a, b) => to_filter(Op::Subtract(
+                legalize_stored(t, odb, a, tree, input_commit, reader)?,
+                legalize_stored(t, odb, b, tree, input_commit, reader)?,
+            )),
+            Op::Exclude(f) => {
+                let f = legalize_stored(t, odb, f, tree, input_commit, reader)?;
+                to_filter(Op::Exclude(legalize_selector(t, f, tree)?))
+            }
+            Op::Select(f) => {
+                let f = legalize_stored(t, odb, f, tree, input_commit, reader)?;
+                to_filter(Op::Select(legalize_selector(t, f, tree)?))
+            }
+            Op::Meta(meta, f) => to_filter(Op::Meta(
+                meta,
+                legalize_stored(t, odb, f, tree, input_commit, reader)?,
+            )),
+            Op::Pin(f) => to_filter(Op::Pin(legalize_stored(
+                t,
+                odb,
+                f,
+                tree,
+                input_commit,
+                reader,
+            )?)),
+            Op::Stored(path) => get_stored(t, odb, tree, input_commit, reader, &path)?,
+            Op::Workspace(path) => {
+                if let Some((redirect, _)) = resolve_workspace_redirect(t, odb, reader, &path) {
+                    legalize_stored(t, odb, redirect, tree, input_commit, reader)?
                 } else {
-                    let current_parsed = tree::read_tree(t, odb, current_tree)?;
-                    legalize_stored(t, odb, *filter, current_tree, input_commit, &current_parsed)?
-                };
-                result.push(legalized);
-                // Only compute the intermediate tree if a subsequent element still needs
-                // legalization — the tree is passed to legalize_stored, which uses it to
-                // resolve Stored/Starlark refs.  Elements that don't need legalization
-                // (e.g. a trailing Prefix) return immediately via the fast-path, so
-                // running apply just to compute a tree they'll never use is pure waste.
-                if filters[i + 1..].iter().any(|&f| needs_legalization(f)) {
-                    current_tree = apply(t, legalized, Rewrite::from_tree(current_tree))?.tree;
+                    get_workspace(t, odb, tree, input_commit, reader, &path)?
                 }
             }
-            to_filter(Op::Chain(result))
-        }
-        Op::Subtract(a, b) => to_filter(Op::Subtract(
-            legalize_stored(t, odb, a, tree, input_commit, reader)?,
-            legalize_stored(t, odb, b, tree, input_commit, reader)?,
-        )),
-        Op::Exclude(f) => {
-            let f = legalize_stored(t, odb, f, tree, input_commit, reader)?;
-            to_filter(Op::Exclude(legalize_selector(t, f, tree)?))
-        }
-        Op::Select(f) => {
-            let f = legalize_stored(t, odb, f, tree, input_commit, reader)?;
-            to_filter(Op::Select(legalize_selector(t, f, tree)?))
-        }
-        Op::Meta(meta, f) => to_filter(Op::Meta(
-            meta,
-            legalize_stored(t, odb, f, tree, input_commit, reader)?,
-        )),
-        Op::Pin(f) => to_filter(Op::Pin(legalize_stored(
-            t,
-            odb,
-            f,
-            tree,
-            input_commit,
-            reader,
-        )?)),
-        Op::Stored(path) => get_stored(t, odb, tree, input_commit, reader, &path),
-        Op::Starlark(path, sub) => get_starlark(
-            t,
-            odb,
-            tree,
-            reader,
-            &path,
-            legalize_stored(t, odb, sub, tree, input_commit, reader)?,
-        ),
-        Op::TreeId(path, f) => to_filter(Op::TreeId(
-            path,
-            legalize_stored(t, odb, f, tree, input_commit, reader)?,
-        )),
-        _ => f,
-    };
+            Op::Starlark(path, sub) => {
+                check_experimental_features_enabled("Starlark filter")?;
+                get_starlark(
+                    t,
+                    odb,
+                    tree,
+                    input_commit,
+                    reader,
+                    &path,
+                    legalize_stored(t, odb, sub, tree, input_commit, reader)?,
+                )?
+            }
+            Op::TreeId(path, f) => to_filter(Op::TreeId(
+                path,
+                legalize_stored(t, odb, f, tree, input_commit, reader)?,
+            )),
+            Op::Unapply(commit, f) => to_filter(Op::Unapply(
+                commit,
+                legalize_stored(t, odb, f, tree, input_commit, reader)?,
+            )),
+            op @ (Op::Rev(_) | Op::Hook(_)) => {
+                let commit = input_commit.context("per-commit filter requires commit context")?;
+                let resolved = resolve_commit_filter(t, &op, commit)?;
+                legalize_stored(t, odb, resolved, tree, input_commit, reader)?
+            }
+            _ => f,
+        })
+    })();
 
-    t.memo().legalize.insert(cache_key, r);
-
-    Ok(r)
+    let resolved = resolved.map_err(|error| match error.downcast::<CachedResolutionError>() {
+        Ok(CachedResolutionError(error)) => error,
+        Err(error) => std::sync::Arc::new(error),
+    });
+    t.memo().legalize.insert(cache_key, resolved.clone());
+    resolved.map_err(|error| anyhow::Error::new(CachedResolutionError(error)))
 }
 
 // Compute the difference between the current commit's filter and each parent's filter.
@@ -3082,6 +3158,288 @@ mod tests {
         );
     }
 
+    fn filtered_view_tree(
+        transaction: &cache::Transaction,
+        commit: gix_hash::ObjectId,
+    ) -> gix_hash::ObjectId {
+        if commit.is_null() {
+            tree::empty_id()
+        } else {
+            objects::CommitData::read(transaction.odb(), commit)
+                .unwrap()
+                .tree_id()
+                .unwrap()
+        }
+    }
+
+    #[test]
+    fn unresolvable_revision_empties_the_whole_view() {
+        if !experimental_features_enabled() {
+            return;
+        }
+        for (filter, definition_path) in [
+            (Filter::new().stored("defs/context"), "defs/context.josh"),
+            (Filter::new().workspace("ws"), "ws/workspace.josh"),
+        ] {
+            for (operation, has_parent) in [
+                (":exclude[:$.={#^}]", false),
+                (":exclude[:$.={#^2}]", true),
+                (":exclude[:$.={#missing}]", false),
+                (":exclude[:$.={#missing|#^}]", false),
+                (":rev(=={@^}::secret)", false),
+                (":rev(=={@missing}::secret)", false),
+                (":rev(=={@missing|@^2}::secret)", true),
+            ] {
+                let td = tempfile::tempdir().unwrap();
+                let repo = gix::init_bare(td.path()).unwrap();
+                let definition = format!(":[::valid,{operation}]\n");
+                let source_tree = build_tree(
+                    &repo,
+                    &[
+                        ("valid", "otherwise selected"),
+                        ("secret", "must not become visible"),
+                        ("ws/local", "workspace base"),
+                        (definition_path, &definition),
+                    ],
+                );
+                let root = write_commit(&repo, source_tree, &[], "root");
+                let input = if has_parent {
+                    write_commit(&repo, source_tree, &[root], "single parent")
+                } else {
+                    root
+                };
+                let transaction = test_transaction(&repo);
+                for _ in 0..2 {
+                    let filtered = apply_to_commit(filter, input, &transaction).unwrap();
+                    assert_eq!(
+                        filtered_view_tree(&transaction, filtered),
+                        tree::empty_id(),
+                        "{definition_path}: {operation}"
+                    );
+                    let warnings = compute_warnings(&transaction, filter, source_tree, Some(input));
+                    assert_eq!(warnings.len(), 1, "{warnings:?}");
+                    assert!(warnings[0].contains("whole view is empty"), "{warnings:?}");
+                    assert!(warnings[0].contains(definition_path), "{warnings:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn unresolvable_revision_propagates_through_enclosing_filters() {
+        if !experimental_features_enabled() {
+            return;
+        }
+        let td = tempfile::tempdir().unwrap();
+        let repo = gix::init_bare(td.path()).unwrap();
+        let source_tree = build_tree(
+            &repo,
+            &[
+                ("valid", "otherwise selected"),
+                ("secret", "must not become visible"),
+                ("sibling", "outside the failing definition"),
+                ("ws/local", "workspace base"),
+                ("defs/inner.josh", ":[::valid,:exclude[:$.={#^}]]\n"),
+                ("innerws/workspace.josh", ":$.={#^}\n"),
+                ("defs/outer.josh", ":[::sibling,:exclude[:+defs/inner]]\n"),
+                (
+                    "ws/workspace.josh",
+                    ":[::sibling,:subtract[:/,:+defs/inner]]\n",
+                ),
+                (
+                    "defs/generated.star",
+                    "filter = filter.stored(\"defs/inner\")\n",
+                ),
+            ],
+        );
+        let root = write_commit(&repo, source_tree, &[], "root");
+        let transaction = test_transaction(&repo);
+        for spec in [
+            ":+defs/outer",
+            ":workspace=ws",
+            ":exclude[:+defs/inner]",
+            ":exclude[:exclude[:+defs/inner]]",
+            ":subtract[:/,:+defs/inner]",
+            ":[::sibling,:+defs/inner]",
+            ":[ :/, :+defs/inner]",
+            ":+defs/inner:$revived=\"must not appear\"",
+            ":exclude[:workspace=innerws]",
+            ":[::sibling,:workspace=innerws]",
+            ":#captured[:+defs/inner]",
+            ":!defs/generated[]",
+            ":!defs/generated[:+defs/inner]",
+        ] {
+            let filter = parse(spec).unwrap();
+            for _ in 0..2 {
+                let filtered = apply_to_commit(filter, root, &transaction).unwrap();
+                assert_eq!(
+                    filtered_view_tree(&transaction, filtered),
+                    tree::empty_id(),
+                    "{spec}"
+                );
+                let warnings = compute_warnings(&transaction, filter, source_tree, Some(root));
+                assert_eq!(warnings.len(), 1, "{spec}: {warnings:?}");
+                assert!(warnings[0].contains("{#^}"), "{spec}: {warnings:?}");
+                assert!(
+                    warnings[0].contains("has no parent 1"),
+                    "{spec}: {warnings:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn unresolvable_revision_recovers_and_empties_again_across_history() {
+        if !experimental_features_enabled() {
+            return;
+        }
+        for (filter, definition_path, output_path, workspace) in [
+            (
+                Filter::new().stored("defs/context"),
+                "defs/context.josh",
+                "defs/context.josh",
+                false,
+            ),
+            (
+                Filter::new().workspace("ws"),
+                "ws/workspace.josh",
+                "workspace.josh",
+                true,
+            ),
+        ] {
+            let td = tempfile::tempdir().unwrap();
+            let repo = gix::init_bare(td.path()).unwrap();
+            let definition = "selected = :$.={#baseline|#^2}:/payload\n";
+            let source_tree = build_tree(
+                &repo,
+                &[
+                    ("payload/value", "current"),
+                    ("ws/local", "workspace base"),
+                    (definition_path, definition),
+                ],
+            );
+            let root = write_commit(&repo, source_tree, &[], "root");
+            let single = write_commit(&repo, source_tree, &[root], "single parent");
+            let other_tree = build_tree(&repo, &[("payload/value", "second parent")]);
+            let other = write_commit(&repo, other_tree, &[], "other root");
+            let merge = write_commit(&repo, source_tree, &[single, other], "merge");
+            let tip = write_commit(&repo, source_tree, &[merge], "single parent again");
+            let transaction = test_transaction(&repo);
+            let mut expected = vec![
+                (output_path, definition),
+                ("selected/value", "second parent"),
+            ];
+            if workspace {
+                expected.push(("local", "workspace base"));
+            }
+            let resolved_tree = build_tree(&repo, &expected);
+
+            // The input tree and definition never change; only ancestry changes resolution.
+            for (input, expected_tree) in [
+                (root, tree::empty_id()),
+                (single, tree::empty_id()),
+                (merge, resolved_tree),
+                (tip, tree::empty_id()),
+                (merge, resolved_tree),
+                (root, tree::empty_id()),
+            ] {
+                let filtered = apply_to_commit(filter, input, &transaction).unwrap();
+                assert_eq!(
+                    filtered_view_tree(&transaction, filtered),
+                    expected_tree,
+                    "{definition_path} at {input}"
+                );
+                assert_eq!(
+                    compute_revision_warning(&transaction, filter, source_tree, Some(input))
+                        .is_some(),
+                    expected_tree == tree::empty_id(),
+                    "{definition_path} at {input}"
+                );
+            }
+
+            let filtered_tip = apply_to_commit(filter, tip, &transaction).unwrap();
+            let filtered_merge = apply_to_commit(filter, merge, &transaction).unwrap();
+            assert!(!filtered_tip.is_null());
+            assert!(
+                objects::is_descendant_of(transaction.odb(), filtered_tip, filtered_merge).unwrap()
+            );
+
+            // Reusing the cached empty-tree commit must not let a later generative step
+            // revive the view.
+            let chain = filter.chain(parse(":$revived=\"generated\"").unwrap());
+            let generated_tree = build_tree(&repo, &[("revived", "generated")]);
+            for (input, expected_tree) in [
+                (tip, tree::empty_id()),
+                (merge, generated_tree),
+                (tip, tree::empty_id()),
+            ] {
+                let filtered = apply_to_commit(chain, input, &transaction).unwrap();
+                assert_eq!(
+                    filtered_view_tree(&transaction, filtered),
+                    expected_tree,
+                    "chained {definition_path} at {input}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn unresolvable_revision_rejects_reverse_edits() {
+        if !experimental_features_enabled() {
+            return;
+        }
+        for (filter, source_path, output_path, definition) in [
+            (
+                Filter::new().stored("defs/context"),
+                "defs/context.josh",
+                "defs/context.josh",
+                ":+defs/inner\n",
+            ),
+            (
+                Filter::new().workspace("ws"),
+                "ws/workspace.josh",
+                "workspace.josh",
+                ":$.={#^}\n",
+            ),
+        ] {
+            let td = tempfile::tempdir().unwrap();
+            let repo = gix::init_bare(td.path()).unwrap();
+            let source_tree = build_tree(
+                &repo,
+                &[
+                    (source_path, definition),
+                    ("defs/inner.josh", ":$.={#^}\n"),
+                    ("secret", "original"),
+                ],
+            );
+            let root = write_commit(&repo, source_tree, &[], "root");
+            let edited_tree = build_tree(
+                &repo,
+                &[
+                    (output_path, definition),
+                    ("defs/inner.josh", ":$.={#^}\n"),
+                    ("secret", "attempted overwrite"),
+                ],
+            );
+            let edited = write_commit(&repo, edited_tree, &[], "edit");
+            let transaction = test_transaction(&repo);
+            for _ in 0..2 {
+                let error = unapply(
+                    &transaction,
+                    filter,
+                    edited_tree,
+                    source_tree,
+                    Some((edited, root)),
+                )
+                .unwrap_err();
+                assert!(is_unresolved_revision(&error), "{error:#}");
+                let diagnostic = format!("{error:#}");
+                assert!(diagnostic.contains("{#^}"), "{diagnostic}");
+                assert!(diagnostic.contains("has no parent 1"), "{diagnostic}");
+            }
+        }
+    }
+
     #[test]
     fn reverse_stored_filter_resolves_selectors_against_forward_input() {
         if !experimental_features_enabled() {
@@ -3307,7 +3665,8 @@ mod tests {
             None,
             &reader,
             Path::new("defs/static"),
-        );
+        )
+        .unwrap();
         assert_eq!(strict, existing);
     }
     #[test]
