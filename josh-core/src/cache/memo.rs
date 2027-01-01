@@ -74,7 +74,10 @@ pub(crate) struct TransactionMemo {
     pub(crate) intersect: MemoMap<(ObjectId, ObjectId), ObjectId>,
     pub(crate) overlay: MemoMap<(ObjectId, ObjectId), ObjectId>,
     pub(crate) unapply: PartitionedMemoMap<ObjectId, ObjectId, ObjectId>,
-    pub(crate) legalize: MemoMap<(Filter, ObjectId, Option<ObjectId>), Filter>,
+    pub(crate) legalize: MemoMap<
+        (Filter, ObjectId, Option<ObjectId>),
+        Result<Filter, std::sync::Arc<anyhow::Error>>,
+    >,
     pub(crate) downstack_deps: MemoMap<ObjectId, HashSet<DownstackDep>>,
     pub(crate) merge_trees: MemoMap<(ObjectId, ObjectId, ObjectId), ObjectId>,
     pub(crate) references: PartitionedMemoMap<ObjectId, ObjectId, ObjectId>,

@@ -294,6 +294,39 @@ Within `exclude[...]` and `select[...]`, revision expressions are resolved to th
 they select in the forward input tree. Reverse filtering uses that same path set, so a
 push cannot change which paths the selector protects or permits.
 
+#### Unresolvable revision expressions
+
+During normal history filtering, an unresolvable revision expression makes the **whole output
+view empty** for that input commit. Filtering continues; an unavailable parent or an undefined
+binding does not make the history unfilterable.
+
+The failure propagates through enclosing stored/workspace definitions, compositions, exclusions,
+subtractions, and chains. Neither the expression nor its immediate definition is replaced with a
+local empty value: doing so could turn an enclosing exclusion into "exclude nothing" and expose
+the input.
+
+For example, if `guard.josh` contains `:$.={#^}`, both of these views are empty at a root commit,
+which has no parent:
+
+```josh
+:exclude[:+guard]
+:[::always,:+guard]
+```
+
+No sibling output, `.josh` definition files, or implicit workspace-root contents survive that
+failure. Later chain steps cannot add files back into the failed view. Previously filtered
+history is retained; each input commit is resolved independently, so output can become nonempty
+when resolution succeeds and empty again when it fails.
+
+Fallback `|` only handles an absent named binding. If the selected arm cannot resolve, the
+whole view becomes empty; fallback does not catch missing-parent or other resolution failures.
+Reverse filtering rejects edits that require an unresolved revision rather than silently
+discarding those edits.
+[`josh compose`](../contributing/josh-compose.md#revision-object-expressions) uses the same
+empty-whole-view behavior and warns during workspace preparation. `josh-filter` warns for
+affected input tips, rather than every ancestor visited. The GraphQL and push-warning
+interfaces also report the unresolved expression and its cause.
+
 ### Workspace **`:workspace=a`**
 Like stored filters, but with an additional "base" component that first selects the specified directory
 (called the "workspace root") before applying the filter from the ``workspace.josh`` file inside it.
