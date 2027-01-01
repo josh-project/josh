@@ -108,8 +108,31 @@ async fn main() -> anyhow::Result<()> {
 
     match cli.command {
         Commands::Init => {
-            // TODO
-            return Ok(());
+            let (_repo_path, _cache, transaction) = open_repo(cli.data_dir.as_deref())?;
+            const MASTER: &str = "refs/heads/master";
+
+            anyhow::ensure!(transaction.repo().is_bare(), "Metarepo must be bare");
+            if transaction.resolve_ref(MASTER)?.is_some() {
+                anyhow::bail!("Metarepo master already exists");
+            }
+
+            let signature = josh_core::git::user_signature(&transaction)?;
+            let commit = josh_core::objects::write_commit(
+                transaction.odb(),
+                josh_core::filter::tree::empty_id(),
+                &[],
+                &signature,
+                &signature,
+                "Initialize metarepo",
+            )?;
+            transaction.update_ref(
+                MASTER,
+                josh_core::cache::Expected::Absent,
+                commit,
+                "josh-cq init",
+            )?;
+            transaction.flush_mem_odb()?;
+            println!("Initialized metarepo");
         }
         Commands::Serve(args) => run_serve(args).await?,
         Commands::Action(action) => {

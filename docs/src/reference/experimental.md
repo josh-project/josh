@@ -4,6 +4,26 @@ Experimental features are opt-in and must be enabled at runtime by setting the
 environment variable `JOSH_EXPERIMENTAL_FEATURES=1`. Their behaviour or syntax
 may change in future releases.
 
+## Import a linked repository
+
+To bring an existing project into a bare metarepo with its history intact,
+register the project as a link and import it once:
+
+```sh
+git init --bare meta
+josh-cq --data-dir meta init
+cd meta
+export JOSH_EXPERIMENTAL_FEATURES=1
+josh link add "$WEB_URL" :/apps/web --id web
+josh link import web
+```
+
+`josh-cq init` creates `master` and refuses to replace an existing branch.
+`josh link import` merges the linked branch into `master` under
+`content/apps/web/`, leaving the source repository unchanged. The link must
+select a single subdirectory, and the destination must be unused. Filtering
+`master` with `:/content:/apps/web` recovers the original project history.
+
 ## Submodule links
 
 `josh remote add NAME URL --submodules` reads every submodule configured in
