@@ -61,7 +61,9 @@ entry to the ``workspace.josh`` file and commit that.
 
 You can add the mapping at the end of the file using a simple syntax. Josh validates
 `workspace.josh` on push but preserves its contents, including formatting, comments, and
-revision object expressions.
+revision object expressions. Revision-dependent branches and nested definitions are resolved
+against the original input before checking reversibility, so edits through a resolved mapping
+can be pushed without replacing its source with object IDs.
 
 To format it in place before committing, run:
 

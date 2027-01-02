@@ -1705,18 +1705,18 @@ fn unapply_per_rev_filter(
             } else {
                 parse(&ws_file)?
             };
-            if invert(parsed).is_err() {
-                return Err(anyhow!("Invalid workspace: not reversible"));
-            }
             let parent_reader = tree::read_tree(transaction, odb, parent_tree)?;
-            let workspace = get_filter(
+            let workspace = legalize_stored(
                 transaction,
                 odb,
+                parsed,
                 parent_tree,
                 parent_commit,
-                &tree_reader,
-                Path::new("workspace.josh"),
+                &parent_reader,
             )?;
+            if invert(workspace).is_err() {
+                return Err(anyhow!("Invalid workspace: not reversible"));
+            }
             let original_workspace = get_filter(
                 transaction,
                 odb,
@@ -3438,6 +3438,105 @@ mod tests {
                 assert!(diagnostic.contains("has no parent 1"), "{diagnostic}");
             }
         }
+    }
+
+    #[test]
+    fn reverse_workspace_resolves_definitions_before_inverting() {
+        if !experimental_features_enabled() {
+            return;
+        }
+        for definition in [
+            "a = :rev(=={@}:/src,_:/hidden)\n",
+            "a = :rev(=={@}:/src:exclude[:$.={#}:/src::protected],_:empty)\n",
+            "a = :+defs/revision\n",
+            "a = :workspace=inner\n",
+        ] {
+            let td = tempfile::tempdir().unwrap();
+            let repo = gix::init_bare(td.path()).unwrap();
+            let parent_tree = build_tree(
+                &repo,
+                &[
+                    ("src/file", "original"),
+                    ("src/protected", "protected"),
+                    ("hidden/file", "hidden"),
+                    ("ws/workspace.josh", definition),
+                    ("defs/revision.josh", ":rev(=={@}:/src,_:/hidden)\n"),
+                    ("inner/workspace.josh", ":rev(=={@}:/src,_:/hidden)\n"),
+                ],
+            );
+            let root = write_commit(&repo, parent_tree, &[], "root");
+            let parent = write_commit(&repo, parent_tree, &[root], "parent");
+            let transaction = test_transaction(&repo);
+            let filter = Filter::new().workspace("ws");
+            let filtered_parent = apply_to_commit(filter, parent, &transaction).unwrap();
+            let edited_blob = objects::write_blob(transaction.odb(), b"edited").unwrap();
+            let edited_tree = tree::insert_oid(
+                transaction.odb(),
+                filtered_view_tree(&transaction, filtered_parent),
+                Path::new("a/file"),
+                edited_blob,
+                0o100644,
+            )
+            .unwrap();
+            let edited = write_commit(&repo, edited_tree, &[filtered_parent], "edit");
+            let reversed = unapply(
+                &transaction,
+                filter,
+                edited_tree,
+                parent_tree,
+                Some((edited, parent)),
+            )
+            .unwrap();
+            let expected = tree::insert_oid(
+                transaction.odb(),
+                parent_tree,
+                Path::new("src/file"),
+                edited_blob,
+                0o100644,
+            )
+            .unwrap();
+            assert_eq!(reversed, expected, "{definition}");
+
+            let reconstructed = write_commit(&repo, reversed, &[parent], "edit");
+            let refiltered = apply_to_commit(filter, reconstructed, &transaction).unwrap();
+            assert_eq!(
+                filtered_view_tree(&transaction, refiltered),
+                edited_tree,
+                "{definition}"
+            );
+        }
+    }
+
+    #[test]
+    fn reverse_workspace_rejects_noninvertible_resolved_definition() {
+        if !experimental_features_enabled() {
+            return;
+        }
+        let td = tempfile::tempdir().unwrap();
+        let repo = gix::init_bare(td.path()).unwrap();
+        let parent_tree = build_tree(
+            &repo,
+            &[("src/file", "original"), ("ws/workspace.josh", ":/src\n")],
+        );
+        let parent = write_commit(&repo, parent_tree, &[], "parent");
+        let edited_tree = build_tree(
+            &repo,
+            &[
+                ("file", "edited"),
+                ("workspace.josh", ":rev(=={@}:PATHS,_:/src)\n"),
+            ],
+        );
+        let edited = write_commit(&repo, edited_tree, &[], "edit");
+        let transaction = test_transaction(&repo);
+        let error = unapply(
+            &transaction,
+            Filter::new().workspace("ws"),
+            edited_tree,
+            parent_tree,
+            Some((edited, parent)),
+        )
+        .unwrap_err();
+        assert_eq!(error.to_string(), "Invalid workspace: not reversible");
     }
 
     #[test]
