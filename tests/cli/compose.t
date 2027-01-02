@@ -253,3 +253,18 @@ workspace identity between invocations.
 
   $ josh compose list-jobs --all --arg input=HEAD --revision "${merge}" "${filter}" >/dev/null 2>&1
   [2]
+
+Revision branches use the original input, including worktree and index snapshots.
+
+  $ revision_filter=':rev(=={@}::selected,_:empty)'
+  $ for input in "${parent}" "${current}" "${merge}" . +; do
+  >   expected=$(josh compose list-jobs --all --revision "$input" ::selected)
+  >   actual=$(josh compose list-jobs --all --revision "$input" "$revision_filter")
+  >   test "$actual" = "$expected" || exit 1
+  > done
+  $ expected=$(josh compose list-jobs --all --revision "${explicit}" ::selected)
+  $ actual=$(josh compose list-jobs --all --arg target="${merge}" --revision "${explicit}" ':rev(=={@target^2}::selected,_:empty)')
+  $ test "$actual" = "$expected"
+  $ actual=$(josh compose list-jobs --all --arg target="${merge}" --revision "${current}" ':rev(<{@target}::selected,_:empty)')
+  $ expected=$(josh compose list-jobs --all --revision "${current}" ::selected)
+  $ test "$actual" = "$expected"

@@ -101,14 +101,11 @@ pub fn prepare_workspace(
     let resolved = (|| {
         let parsed_filter = josh_filter::parse_with_resolver(filter_spec, &resolver)
             .with_context(|| format!("failed to parse filter: {filter_spec:?}"))?;
-        let source_tree = josh_core::objects::CommitData::read(transaction.odb(), source_commit)
-            .context("compose input is not a commit")?
-            .tree_id()?;
         let parser = |definition: &str| josh_filter::parse_with_resolver(definition, &resolver);
         josh_core::filter::resolve_repository_filters(
             transaction,
             parsed_filter,
-            source_tree,
+            source_commit,
             &parser,
         )
         .context("failed to resolve repository-backed compose filters")
@@ -123,9 +120,12 @@ pub fn prepare_workspace(
             josh_core::filter::Filter::new().empty()
         }
     };
-    let filter = josh_core::filter::Filter::new().squash().chain(user_filter);
-
-    let filtered_commit = josh_core::filter_commit(transaction, filter, source_commit)
+    let squash = josh_core::filter::Filter::new().squash();
+    // Cache the user filter against the snapshot, not against the original history:
+    // caching a chain on the original commit would require its ancestor hints.
+    let snapshot = josh_core::filter_commit(transaction, squash, source_commit)
+        .context("failed to squash compose input")?;
+    let filtered_commit = josh_core::filter_commit(transaction, user_filter, snapshot)
         .context("failed to apply filter")?;
     let ws_tree = if filtered_commit.is_null() {
         josh_core::filter::tree::empty_id()
@@ -134,7 +134,7 @@ pub fn prepare_workspace(
             .context("filtered result is not a commit")?
             .tree_id()?
     };
-    let safe_name = josh_core::filter::as_tree(transaction, filter)
+    let safe_name = josh_core::filter::as_tree(transaction, squash.chain(user_filter))
         .context("failed to compute filter id")?
         .to_string();
 
@@ -407,6 +407,201 @@ mod tests {
         )
         .unwrap();
         assert_eq!(graph.root().ws_tree, josh_core::filter::tree::empty_id());
+    }
+
+    #[test]
+    fn preparation_resolves_revision_branches_before_squashing() {
+        if !josh_filter::experimental_features_enabled() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let repo = gix::init_bare(dir.path()).unwrap();
+        let definition = ":rev(=={@}:/selected,_:/fallback)\n";
+        let source_tree = build_tree(
+            &repo,
+            &[
+                ("selected/value", "selected"),
+                ("fallback/value", "fallback"),
+                ("defs/pick.josh", definition),
+                ("defs/nested.josh", ":+defs/pick\n"),
+                ("ws/workspace.josh", ":+defs/nested\n"),
+                (
+                    "scripts/pick.star",
+                    "filter = filter.stored(\"defs/pick\")\n",
+                ),
+            ],
+        );
+        let root = commit(&repo, source_tree, &[]);
+        let first = commit(&repo, source_tree, &[root]);
+        let second_tree = build_tree(
+            &repo,
+            &[("selected/value", "second"), ("fallback/value", "fallback")],
+        );
+        let second = commit(&repo, second_tree, &[root]);
+        let merge = commit(&repo, source_tree, &[first, second]);
+        let descendant = commit(&repo, source_tree, &[merge]);
+        let transaction = transaction(&repo);
+
+        for input in [root, first, merge] {
+            for spec in [
+                ":rev(=={@}:/selected,_:/fallback)",
+                ":rev(=={@baseline|@}:/selected,_:/fallback)",
+                ":/selected:rev(=={@}::value,_:empty)",
+                ":+defs/pick",
+                ":+defs/nested",
+                ":workspace=ws",
+                ":!scripts/pick[:empty]",
+                ":#capture[:rev(=={@}:/selected,_:/fallback)]:#/capture",
+            ] {
+                let (tree, _) =
+                    prepare_workspace(&transaction, spec, &input.to_string(), &[]).unwrap();
+                assert_eq!(
+                    josh_core::filter::tree::get_blob(
+                        &transaction,
+                        transaction.odb(),
+                        tree,
+                        std::path::Path::new("value"),
+                    ),
+                    "selected",
+                    "{spec} at {input}"
+                );
+            }
+        }
+
+        for (input, spec, target, expected) in [
+            (
+                merge,
+                ":rev(=={@target}:/selected,_:/fallback)",
+                merge,
+                "selected",
+            ),
+            (
+                merge,
+                ":rev(=={@target}:/selected,_:/fallback)",
+                first,
+                "fallback",
+            ),
+            (
+                merge,
+                ":rev(<{@target}:/selected,_:/fallback)",
+                descendant,
+                "selected",
+            ),
+            (
+                merge,
+                ":rev(<{@target}:/selected,_:/fallback)",
+                merge,
+                "fallback",
+            ),
+            (
+                merge,
+                ":rev(<={@target}:/selected,_:/fallback)",
+                merge,
+                "selected",
+            ),
+            (
+                second,
+                ":rev(=={@target^2}:/selected,_:/fallback)",
+                merge,
+                "second",
+            ),
+            (
+                root,
+                ":rev(=={@target~2}:/selected,_:/fallback)",
+                merge,
+                "selected",
+            ),
+        ] {
+            let (tree, filter_id) = prepare_workspace(
+                &transaction,
+                spec,
+                &input.to_string(),
+                &[format!("target={target}").parse().unwrap()],
+            )
+            .unwrap();
+            assert_eq!(tree, build_tree(&repo, &[("value", expected)]), "{spec}");
+            let concrete = if expected == "fallback" {
+                ":/fallback"
+            } else {
+                ":/selected"
+            };
+            let (_, concrete_id) =
+                prepare_workspace(&transaction, concrete, &input.to_string(), &[]).unwrap();
+            assert_eq!(filter_id, concrete_id, "{spec}");
+        }
+
+        let graph = crate::load_plan(
+            &transaction,
+            ":rev(=={@}:/selected,_:/fallback)",
+            &merge.to_string(),
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            graph.root().ws_tree,
+            build_tree(&repo, &[("value", "selected")])
+        );
+    }
+
+    #[test]
+    fn preparation_keeps_original_revision_context_through_intermediate_definitions() {
+        if !josh_filter::experimental_features_enabled() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let repo = gix::init_bare(dir.path()).unwrap();
+        let source_tree = build_tree(
+            &repo,
+            &[
+                ("selected/value", "original"),
+                ("defs/pick.josh", ":/wrong\n"),
+            ],
+        );
+        let parent = commit(&repo, source_tree, &[]);
+        let input = commit(&repo, source_tree, &[parent]);
+        let definition = ":rev(=={@}:$.={#}:/selected,_:empty)\n";
+        let replacement_tree = build_tree(
+            &repo,
+            &[
+                ("selected/value", "intermediate"),
+                ("defs/pick.josh", definition),
+            ],
+        );
+        let transaction = transaction(&repo);
+        let (tree, _) = prepare_workspace(
+            &transaction,
+            &format!(":$.={replacement_tree}:+defs/pick"),
+            &input.to_string(),
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            tree,
+            build_tree(
+                &repo,
+                &[("value", "original"), ("defs/pick.josh", definition)],
+            )
+        );
+    }
+
+    #[test]
+    fn preparation_does_not_walk_original_ancestors() {
+        if !josh_filter::experimental_features_enabled() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let repo = gix::init_bare(dir.path()).unwrap();
+        let source_tree = build_tree(&repo, &[("selected/value", "selected")]);
+        let input = commit(&repo, source_tree, &[oid('f')]);
+        let transaction = transaction(&repo);
+        let (tree, _) = prepare_workspace(
+            &transaction,
+            ":rev(=={@}:/selected,_:empty)",
+            &input.to_string(),
+            &[],
+        )
+        .unwrap();
+        assert_eq!(tree, build_tree(&repo, &[("value", "selected")]));
     }
 
     #[test]
