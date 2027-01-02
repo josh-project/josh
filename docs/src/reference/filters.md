@@ -269,9 +269,11 @@ The resulting tree will contain the contents specified by the filter in the ``.j
 Stored filters apply from the root of the repository, making them useful for configuration files that define
 filters to be applied at the repository root level.
 
-With `JOSH_EXPERIMENTAL_FEATURES=1`, stored filters and `workspace.josh` files may use
-input-relative revision object expressions in object-valued positions. The expression is
-resolved separately for each input commit:
+#### Revision object expressions
+
+Revision object expressions are stable and do not require `JOSH_EXPERIMENTAL_FEATURES`.
+Stored filters and `workspace.josh` files may use them in object-valued positions.
+Each expression is resolved separately for each input commit:
 
 ```josh
 # Replace the output with the input commit's first-parent tree.
@@ -288,7 +290,12 @@ so a named primary can make a filter portable by falling back to the input:
 
 Here normal stored-filter evaluation selects the first-parent tree because `baseline` is
 unset. [`josh compose`](../contributing/josh-compose.md#revision-object-expressions) can bind
-`baseline` with `--arg`.
+`baseline` with `--arg`. Compose itself and experimental filters retain their separate
+experimental opt-ins.
+
+Evaluating expressions requires a revision context. A direct `josh-filter` filter argument
+or `--file` input does not supply one; use a stored or workspace definition for evaluation.
+`--fmt` and `-p` can format symbolic expressions without resolving them.
 
 Within `exclude[...]` and `select[...]`, revision expressions are resolved to the paths
 they select in the forward input tree. Reverse filtering uses that same path set, so a

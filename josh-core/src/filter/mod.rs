@@ -3120,9 +3120,6 @@ mod tests {
 
     #[test]
     fn normal_stored_filter_resolves_input_relative_fallback() {
-        if !experimental_features_enabled() {
-            return;
-        }
         let td = tempfile::tempdir().unwrap();
         let repo = gix::init_bare(td.path()).unwrap();
         let parent_tree = build_tree(&repo, &[("selected", "parent")]);
@@ -3189,9 +3186,6 @@ mod tests {
 
     #[test]
     fn unresolvable_revision_empties_the_whole_view() {
-        if !experimental_features_enabled() {
-            return;
-        }
         for (filter, definition_path) in [
             (Filter::new().stored("defs/context"), "defs/context.josh"),
             (Filter::new().workspace("ws"), "ws/workspace.josh"),
@@ -3242,9 +3236,6 @@ mod tests {
 
     #[test]
     fn unresolvable_revision_propagates_through_enclosing_filters() {
-        if !experimental_features_enabled() {
-            return;
-        }
         let td = tempfile::tempdir().unwrap();
         let repo = gix::init_bare(td.path()).unwrap();
         let source_tree = build_tree(
@@ -3269,6 +3260,15 @@ mod tests {
         );
         let root = write_commit(&repo, source_tree, &[], "root");
         let transaction = test_transaction(&repo);
+        let experimental_specs: &[&str] = if experimental_features_enabled() {
+            &[
+                ":#captured[:+defs/inner]",
+                ":!defs/generated[]",
+                ":!defs/generated[:+defs/inner]",
+            ]
+        } else {
+            &[]
+        };
         for spec in [
             ":+defs/outer",
             ":workspace=ws",
@@ -3280,10 +3280,10 @@ mod tests {
             ":+defs/inner:$revived=\"must not appear\"",
             ":exclude[:workspace=innerws]",
             ":[::sibling,:workspace=innerws]",
-            ":#captured[:+defs/inner]",
-            ":!defs/generated[]",
-            ":!defs/generated[:+defs/inner]",
-        ] {
+        ]
+        .into_iter()
+        .chain(experimental_specs.iter().copied())
+        {
             let filter = parse(spec).unwrap();
             for _ in 0..2 {
                 let filtered = apply_to_commit(filter, root, &transaction).unwrap();
@@ -3305,9 +3305,6 @@ mod tests {
 
     #[test]
     fn unresolvable_revision_recovers_and_empties_again_across_history() {
-        if !experimental_features_enabled() {
-            return;
-        }
         for (filter, definition_path, output_path, workspace) in [
             (
                 Filter::new().stored("defs/context"),
@@ -3400,9 +3397,6 @@ mod tests {
 
     #[test]
     fn unresolvable_revision_rejects_reverse_edits() {
-        if !experimental_features_enabled() {
-            return;
-        }
         for (filter, source_path, output_path, definition) in [
             (
                 Filter::new().stored("defs/context"),
@@ -3457,9 +3451,6 @@ mod tests {
 
     #[test]
     fn reverse_workspace_resolves_definitions_before_inverting() {
-        if !experimental_features_enabled() {
-            return;
-        }
         for definition in [
             "a = :rev(=={@}:/src,_:/hidden)\n",
             "a = :rev(=={@}:/src:exclude[:$.={#}:/src::protected],_:empty)\n",
@@ -3524,9 +3515,6 @@ mod tests {
 
     #[test]
     fn reverse_workspace_rejects_noninvertible_resolved_definition() {
-        if !experimental_features_enabled() {
-            return;
-        }
         let td = tempfile::tempdir().unwrap();
         let repo = gix::init_bare(td.path()).unwrap();
         let parent_tree = build_tree(
@@ -3556,9 +3544,6 @@ mod tests {
 
     #[test]
     fn reverse_stored_filter_resolves_selectors_against_forward_input() {
-        if !experimental_features_enabled() {
-            return;
-        }
         for definition in [
             "a = :/sub1:exclude[:$.={#}:/sub1::file1]\n",
             "a = :/sub1:select[:$.={#}:/sub1::file4]\n",
@@ -3621,9 +3606,6 @@ mod tests {
 
     #[test]
     fn contextual_resolution_handles_stored_workspace_and_nested_definitions() {
-        if !experimental_features_enabled() {
-            return;
-        }
         let td = tempfile::tempdir().unwrap();
         let repo = gix::init_bare(td.path()).unwrap();
         let baseline_tree = build_tree(&repo, &[("selected", "baseline")]);
@@ -3694,9 +3676,6 @@ mod tests {
 
     #[test]
     fn contextual_definition_errors_are_strict_and_cache_local() {
-        if !experimental_features_enabled() {
-            return;
-        }
         let td = tempfile::tempdir().unwrap();
         let repo = gix::init_bare(td.path()).unwrap();
         let source_tree = build_tree(
@@ -3750,9 +3729,6 @@ mod tests {
 
     #[test]
     fn contextual_bindings_change_filters_without_changing_static_behavior() {
-        if !experimental_features_enabled() {
-            return;
-        }
         let td = tempfile::tempdir().unwrap();
         let repo = gix::init_bare(td.path()).unwrap();
         let source_tree = build_tree(

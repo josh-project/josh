@@ -37,7 +37,6 @@ Edits to comments, spacing, mapping order, and the executable bit survive unchan
 
 Revision expressions remain dynamic source, not a resolved object ID written back on push.
 
-  $ export JOSH_EXPERIMENTAL_FEATURES=1
   $ git checkout -q master
   $ printf '# dynamic selector\n\na = :/sub1:exclude[:$.={#}:/sub1::hidden]' > ws/workspace.josh
   $ git commit -qam 'use revision expression'

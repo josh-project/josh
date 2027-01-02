@@ -97,7 +97,6 @@ fn parse_object_value(
         ),
         Rule::object_oid => Ok(pair.as_str().parse()?),
         Rule::object_expr => {
-            check_experimental_features_enabled("revision object expression")?;
             let expression = pair.as_str().to_owned();
             let arms = pair.into_inner().map(parse_object_arm).collect::<Vec<_>>();
             let resolver = context.resolver.ok_or_else(|| {
@@ -803,9 +802,6 @@ mod tests {
 
     #[test]
     fn input_and_ancestry_expressions_reach_the_resolver() {
-        if !crate::experimental_features_enabled() {
-            return;
-        }
         let resolver = FakeResolver::new(Baseline::Present);
         for expression in ["{#}", "{#^}", "{#^2}", "{#~}", "{#~3}", "{#^2~3}"] {
             parse_with_resolver(&format!(":$.={expression}"), &resolver).unwrap();
@@ -823,9 +819,6 @@ mod tests {
 
     #[test]
     fn named_tree_and_commit_expressions_are_lowered() {
-        if !crate::experimental_features_enabled() {
-            return;
-        }
         let resolver = FakeResolver::new(Baseline::Present);
         let filter = parse_with_resolver(
             ":[tree=:$.={#baseline},commit=:rev(=={@target^2}:/)]",
@@ -841,9 +834,6 @@ mod tests {
 
     #[test]
     fn present_primary_does_not_resolve_fallback() {
-        if !crate::experimental_features_enabled() {
-            return;
-        }
         let resolver = FakeResolver::new(Baseline::Present);
         parse_with_resolver(":$.={#baseline|#^9}", &resolver).unwrap();
         assert_eq!(
@@ -854,9 +844,6 @@ mod tests {
 
     #[test]
     fn absent_primary_selects_fallback() {
-        if !crate::experimental_features_enabled() {
-            return;
-        }
         let resolver = FakeResolver::new(Baseline::Unset);
         parse_with_resolver(":$.={#baseline|#^}", &resolver).unwrap();
         assert_eq!(
@@ -870,9 +857,6 @@ mod tests {
 
     #[test]
     fn invalid_primary_does_not_select_fallback() {
-        if !crate::experimental_features_enabled() {
-            return;
-        }
         let resolver = FakeResolver::new(Baseline::Invalid);
         let error = parse_with_resolver(":$.={#baseline|#^}", &resolver).unwrap_err();
         assert!(error.is::<UnresolvedObjectExpression>());
@@ -889,9 +873,6 @@ mod tests {
 
     #[test]
     fn undefined_variables_and_fallback_failures_are_reported() {
-        if !crate::experimental_features_enabled() {
-            return;
-        }
         let resolver = FakeResolver::new(Baseline::Unset);
         let undefined = parse_with_resolver(":$.={#baseline}", &resolver).unwrap_err();
         assert!(undefined.is::<UnresolvedObjectExpression>());
@@ -910,9 +891,6 @@ mod tests {
 
     #[test]
     fn invalid_fallback_forms_are_rejected() {
-        if !crate::experimental_features_enabled() {
-            return;
-        }
         let resolver = FakeResolver::new(Baseline::Unset);
         assert!(
             parse_with_resolver(":$.={#baseline|@^}", &resolver)
@@ -931,9 +909,6 @@ mod tests {
 
     #[test]
     fn object_positions_enforce_selector_kind() {
-        if !crate::experimental_features_enabled() {
-            return;
-        }
         let resolver = FakeResolver::new(Baseline::Present);
         assert!(parse_with_resolver(":$.={#baseline}", &resolver).is_ok());
         assert!(parse_with_resolver(":$.={@baseline}", &resolver).is_err());
@@ -942,20 +917,25 @@ mod tests {
         assert!(parse_with_resolver(":squash({@baseline}:/)", &resolver).is_ok());
         assert!(parse_with_resolver(":squash({#baseline}:/)", &resolver).is_err());
 
-        for spec in [
-            ":unapply({@baseline}:/)",
-            ":squash({@baseline}:/)",
-            ":_={@baseline}",
+        for (spec, feature) in [
+            (":unapply({@baseline}:/)", "unapply filter"),
+            (":_={@baseline}", "downstack filter"),
         ] {
-            assert!(Grammar::parse(Rule::filter_chain, spec).is_ok(), "{spec}");
+            let parsed = parse_with_resolver(spec, &resolver);
+            if crate::experimental_features_enabled() {
+                assert!(parsed.is_ok(), "{spec}");
+            } else {
+                assert_eq!(
+                    parsed.unwrap_err().to_string(),
+                    format!("{feature} requires JOSH_EXPERIMENTAL_FEATURES=1"),
+                    "{spec}"
+                );
+            }
         }
     }
 
     #[test]
     fn nested_filters_keep_the_resolver_context() {
-        if !crate::experimental_features_enabled() {
-            return;
-        }
         let resolver = FakeResolver::new(Baseline::Present);
         parse_with_resolver(
             ":[outer=:[inner=:$.={#baseline}],rev=:rev(=={@target}:$.={#^})]",
@@ -985,17 +965,10 @@ mod tests {
     #[test]
     fn context_free_parser_requires_a_resolver() {
         let error = parse(":$.={#baseline|#^}").unwrap_err().to_string();
-        if crate::experimental_features_enabled() {
-            assert_eq!(
-                error,
-                "object expression `{#baseline|#^}` requires a revision resolver"
-            );
-        } else {
-            assert_eq!(
-                error,
-                "revision object expression requires JOSH_EXPERIMENTAL_FEATURES=1"
-            );
-        }
+        assert_eq!(
+            error,
+            "object expression `{#baseline|#^}` requires a revision resolver"
+        );
     }
 
     #[test]

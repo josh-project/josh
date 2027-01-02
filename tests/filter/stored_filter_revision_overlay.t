@@ -2,7 +2,6 @@ Edit an overlaid file selected through a canonical revision object expression
 
   $ export TERM=dumb
   $ export RUST_LOG_STYLE=never
-  $ export JOSH_EXPERIMENTAL_FEATURES=1
 
   $ git init -q real_repo
   $ cd real_repo
