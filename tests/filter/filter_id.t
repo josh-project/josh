@@ -582,9 +582,9 @@ Test :PATHS
   .
   └── paths
 
-Test revision object expressions (the syntax is experimental)
+Revision object expressions are stable, but a context-free filter has no revision resolver.
   $ josh-filter -i ':$.={#}' 2>&1 | head -1
-  ERROR: revision object expression requires JOSH_EXPERIMENTAL_FEATURES=1
+  ERROR: object expression `{#}` requires a revision resolver
 
 Test :INDEX (the filter is experimental; parsing it needs the opt-in)
   $ josh-filter -i ':INDEX' 2>&1 | head -1
