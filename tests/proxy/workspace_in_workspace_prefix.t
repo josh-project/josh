@@ -213,24 +213,21 @@
   $ git commit -a -m "add workspace filter"
   [master a5a685f] add workspace filter
    1 file changed, 1 insertion(+)
-  $ git sync
-  ! refs/heads/master -> refs/heads/master
-  Pushing to http://localhost:8002/real_repo.git:workspace=ws2.git
-  POST git-receive-pack (493 bytes)
-  remote: josh-proxy: pre-receive hook        
-  remote: upstream: response status: 500 Internal Server Error        
-  remote: upstream: response body:        
-  remote: 
-  remote: 
-  remote: Can't apply "add workspace filter" (a5a685ff773c9d3e2d4535a7c0b71b8752dc8b45)        
-  remote: Invalid workspace: not reversible        
-  remote: error: hook declined to update refs/heads/master        
-  error: failed to push some refs to 'http://localhost:8002/real_repo.git:workspace=ws2.git'
-  
-  $ git ls-tree -r HEAD
-  100644 blob e69de29bb2d1d6434b8b29ae775ad8c2e48c5391\tfile1 (esc)
-  100644 blob 63c4399dfb47e109da4e7d6c01751b5171b9aa38\tworkspace.josh (esc)
-
+  $ definition=$(git rev-parse HEAD:workspace.josh)
+  $ git sync >sync.log 2>&1 || { cat sync.log; false; }
+  $ test "$(git rev-parse HEAD:workspace.josh)" = "$definition"
   $ cat foo/workspace.josh
-  *: No such file or directory (glob)
-  [1]
+  a/b = :/sub2
+  c = :/sub1
+  $ cat foo/a/b/file2 foo/c/subsub/file1
+  contents1
+  contents1
+  $ echo edited-through-nested-workspace > foo/a/b/file2
+  $ git commit -qam "edit nested workspace"
+  $ git sync >sync.log 2>&1 || { cat sync.log; false; }
+  $ git -C ../real_repo fetch -q origin
+  $ git -C ../real_repo show origin/master:sub2/file2
+  edited-through-nested-workspace
+  $ git -C ../real_repo show origin/master:ws/workspace.josh
+  a/b = :/sub2
+  c = :/sub1
