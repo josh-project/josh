@@ -364,9 +364,6 @@ mod tests {
     }
     #[test]
     fn preparation_empties_the_whole_unresolvable_view() {
-        if !josh_filter::experimental_features_enabled() {
-            return;
-        }
         let dir = tempfile::tempdir().unwrap();
         let repo = gix::init_bare(dir.path()).unwrap();
         let source_tree = build_tree(
@@ -399,21 +396,25 @@ mod tests {
             }
         }
         assert!(prepare_workspace(&transaction, ":[", &root.to_string(), &[]).is_err());
-        let graph = crate::load_plan(
+        let graph_tree = crate::load_plan(
             &transaction,
             ":exclude[:workspace=ws]",
             &root.to_string(),
             &[],
         )
-        .unwrap();
-        assert_eq!(graph.root().ws_tree, josh_core::filter::tree::empty_id());
+        .map(|graph| graph.root().ws_tree);
+        if josh_filter::experimental_features_enabled() {
+            assert_eq!(graph_tree.unwrap(), josh_core::filter::tree::empty_id());
+        } else {
+            assert_eq!(
+                graph_tree.unwrap_err().to_string(),
+                "josh compose graph requires JOSH_EXPERIMENTAL_FEATURES=1"
+            );
+        }
     }
 
     #[test]
     fn preparation_resolves_revision_branches_before_squashing() {
-        if !josh_filter::experimental_features_enabled() {
-            return;
-        }
         let dir = tempfile::tempdir().unwrap();
         let repo = gix::init_bare(dir.path()).unwrap();
         let definition = ":rev(=={@}:/selected,_:/fallback)\n";
@@ -441,6 +442,14 @@ mod tests {
         let merge = commit(&repo, source_tree, &[first, second]);
         let descendant = commit(&repo, source_tree, &[merge]);
         let transaction = transaction(&repo);
+        let experimental_specs: &[&str] = if josh_filter::experimental_features_enabled() {
+            &[
+                ":!scripts/pick[:empty]",
+                ":#capture[:rev(=={@}:/selected,_:/fallback)]:#/capture",
+            ]
+        } else {
+            &[]
+        };
 
         for input in [root, first, merge] {
             for spec in [
@@ -450,9 +459,10 @@ mod tests {
                 ":+defs/pick",
                 ":+defs/nested",
                 ":workspace=ws",
-                ":!scripts/pick[:empty]",
-                ":#capture[:rev(=={@}:/selected,_:/fallback)]:#/capture",
-            ] {
+            ]
+            .into_iter()
+            .chain(experimental_specs.iter().copied())
+            {
                 let (tree, _) =
                     prepare_workspace(&transaction, spec, &input.to_string(), &[]).unwrap();
                 assert_eq!(
@@ -530,24 +540,28 @@ mod tests {
             assert_eq!(filter_id, concrete_id, "{spec}");
         }
 
-        let graph = crate::load_plan(
+        let graph_tree = crate::load_plan(
             &transaction,
             ":rev(=={@}:/selected,_:/fallback)",
             &merge.to_string(),
             &[],
         )
-        .unwrap();
-        assert_eq!(
-            graph.root().ws_tree,
-            build_tree(&repo, &[("value", "selected")])
-        );
+        .map(|graph| graph.root().ws_tree);
+        if josh_filter::experimental_features_enabled() {
+            assert_eq!(
+                graph_tree.unwrap(),
+                build_tree(&repo, &[("value", "selected")])
+            );
+        } else {
+            assert_eq!(
+                graph_tree.unwrap_err().to_string(),
+                "josh compose graph requires JOSH_EXPERIMENTAL_FEATURES=1"
+            );
+        }
     }
 
     #[test]
     fn preparation_keeps_original_revision_context_through_intermediate_definitions() {
-        if !josh_filter::experimental_features_enabled() {
-            return;
-        }
         let dir = tempfile::tempdir().unwrap();
         let repo = gix::init_bare(dir.path()).unwrap();
         let source_tree = build_tree(
@@ -586,9 +600,6 @@ mod tests {
 
     #[test]
     fn preparation_does_not_walk_original_ancestors() {
-        if !josh_filter::experimental_features_enabled() {
-            return;
-        }
         let dir = tempfile::tempdir().unwrap();
         let repo = gix::init_bare(dir.path()).unwrap();
         let source_tree = build_tree(&repo, &[("selected/value", "selected")]);
@@ -606,9 +617,6 @@ mod tests {
 
     #[test]
     fn preparation_resolves_outer_and_stored_expressions() {
-        if !josh_filter::experimental_features_enabled() {
-            return;
-        }
         let dir = tempfile::tempdir().unwrap();
         let repo = gix::init_bare(dir.path()).unwrap();
         let parent_tree = build_tree(&repo, &[("selected", "parent")]);

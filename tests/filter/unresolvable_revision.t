@@ -1,6 +1,5 @@
 Unresolvable definitions empty the whole view and warn at the selected input, including cache hits.
 
-  $ export JOSH_EXPERIMENTAL_FEATURES=1
   $ git init -q repo
   $ cd repo
   $ mkdir defs

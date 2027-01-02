@@ -562,9 +562,6 @@ mod tests {
 
     #[test]
     fn symbolic_squash_retains_last_wins_when_revisions_alias() {
-        if !crate::experimental_features_enabled() {
-            return;
-        }
         struct AliasedRevisions;
         impl parse::ObjectResolver for AliasedRevisions {
             fn resolve(
