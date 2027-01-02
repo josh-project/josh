@@ -579,13 +579,17 @@ fn check_filter_predicate(filter: Filter, predicate: &impl Fn(&Op) -> bool) -> b
 
 fn needs_repository_resolution(filter: Filter) -> bool {
     check_filter_predicate(filter, &|op| {
-        matches!(op, Op::Workspace(_) | Op::Stored(_) | Op::Starlark(_, _))
+        matches!(
+            op,
+            Op::Workspace(_) | Op::Stored(_) | Op::Starlark(_, _) | Op::Rev(_) | Op::Hook(_)
+        )
     })
 }
 
 struct RepositoryFilterResolver<'a> {
     transaction: &'a cache::Transaction,
     odb: &'a josh_memodb::Odb,
+    input: Rewrite,
     parser: &'a dyn Fn(&str) -> anyhow::Result<Filter>,
     parsed_blobs: HashMap<gix_hash::ObjectId, Filter>,
     resolved: HashMap<(Filter, gix_hash::ObjectId), Option<Filter>>,
@@ -700,23 +704,21 @@ impl RepositoryFilterResolver<'_> {
                         .copied()
                         .any(needs_repository_resolution)
                     {
-                        current_tree =
-                            apply(self.transaction, filter, Rewrite::from_tree(current_tree))
-                                .context("failed to apply repository-filter chain prefix")?
-                                .tree_id();
+                        current_tree = apply(
+                            self.transaction,
+                            filter,
+                            self.input.clone().with_tree(current_tree),
+                        )
+                        .context("failed to apply repository-filter chain prefix")?
+                        .tree_id();
                     }
                 }
                 to_filter(Op::Chain(result))
             }
-            Op::Rev(filters) => to_filter(Op::Rev(
-                filters
-                    .into_iter()
-                    .map(|(matcher, filter)| {
-                        self.resolve(filter, tree_id, reader)
-                            .map(|filter| (matcher, filter))
-                    })
-                    .collect::<anyhow::Result<Vec<_>>>()?,
-            )),
+            op @ (Op::Rev(_) | Op::Hook(_)) => {
+                let selected = resolve_commit_filter(self.transaction, &op, self.input.commit)?;
+                self.resolve(selected, tree_id, reader)?
+            }
             Op::Subtract(a, b) => to_filter(Op::Subtract(
                 self.resolve(a, tree_id, reader)?,
                 self.resolve(b, tree_id, reader)?,
@@ -768,14 +770,18 @@ impl RepositoryFilterResolver<'_> {
             Op::Starlark(path, subfilter) => {
                 check_experimental_features_enabled("Starlark filter")?;
                 let subfilter = self.resolve(subfilter, tree_id, reader)?;
-                let filtered_tree = apply(self.transaction, subfilter, Rewrite::from_tree(tree_id))
-                    .with_context(|| {
-                        format!(
-                            "failed to apply Starlark input filter `{}` in tree {tree_id}",
-                            path.display()
-                        )
-                    })?
-                    .tree_id();
+                let filtered_tree = apply(
+                    self.transaction,
+                    subfilter,
+                    self.input.clone().with_tree(tree_id),
+                )
+                .with_context(|| {
+                    format!(
+                        "failed to apply Starlark input filter `{}` in tree {tree_id}",
+                        path.display()
+                    )
+                })?
+                .tree_id();
                 let script_path = path.with_added_extension("star");
                 let script = self.script(reader, &script_path)?;
                 let generated = josh_starlark::evaluate(&script, filtered_tree, self.odb)
@@ -807,23 +813,32 @@ impl RepositoryFilterResolver<'_> {
     }
 }
 
-/// Resolve repository-backed filters using a caller-supplied parser.
+/// Resolve a virtual definition against an original input commit.
 ///
-/// The returned filter contains no `Stored`, `Workspace`, or `Starlark`
-/// operations. Parsing, repository lookup, evaluation, invertibility, and
-/// intermediate-chain application errors are propagated with definition
-/// context. Caches are local to this call.
+/// The caller-supplied parser resolves object expressions. Revision branches and hooks
+/// select against `input_commit`, while nested definitions are read from intermediate
+/// chain trees. The returned filter contains no `Stored`, `Workspace`, `Starlark`,
+/// `Rev`, or `Hook` operations and can be applied after squashing the input.
+///
+/// Unlike a stored file, the virtual definition adds no source file and does not
+/// require the outer filter to be invertible. Nested stored definitions retain their
+/// invertibility checks. Resolution errors propagate with definition context, and
+/// caches are local to this call.
 pub fn resolve_repository_filters(
     transaction: &cache::Transaction,
     filter: Filter,
-    tree_id: gix_hash::ObjectId,
+    input_commit: gix_hash::ObjectId,
     parser: &dyn Fn(&str) -> anyhow::Result<Filter>,
 ) -> anyhow::Result<Filter> {
     let odb = transaction.odb();
+    let commit = objects::CommitData::read(odb, input_commit)?;
+    let input = Rewrite::from_commit_data(&commit)?;
+    let tree_id = input.tree_id();
     let reader = tree::read_tree(transaction, odb, tree_id)?;
     RepositoryFilterResolver {
         transaction,
         odb,
+        input,
         parser,
         parsed_blobs: HashMap::new(),
         resolved: HashMap::new(),
@@ -3094,7 +3109,7 @@ mod tests {
         let resolved = resolve_repository_filters(
             &transaction,
             Filter::new().stored("optional"),
-            source_tree,
+            write_commit(&repo, source_tree, &[], "source"),
             &parse,
         )
         .unwrap();
@@ -3628,8 +3643,13 @@ mod tests {
             Filter::new().workspace("ws"),
         ]);
 
-        let resolved =
-            resolve_repository_filters(&transaction, filter, source_tree, &parser).unwrap();
+        let resolved = resolve_repository_filters(
+            &transaction,
+            filter,
+            write_commit(&repo, source_tree, &[], "source"),
+            &parser,
+        )
+        .unwrap();
         assert!(!needs_repository_resolution(resolved));
         let rendered = pretty(resolved, 0);
         assert!(rendered.contains(&baseline_tree.to_string()));
@@ -3660,8 +3680,13 @@ mod tests {
         let transaction = test_transaction(&repo);
         let filter = parse(&format!(":$.={replacement_tree}:+defs/pick")).unwrap();
 
-        let resolved =
-            resolve_repository_filters(&transaction, filter, source_tree, &parse).unwrap();
+        let resolved = resolve_repository_filters(
+            &transaction,
+            filter,
+            write_commit(&repo, source_tree, &[], "source"),
+            &parse,
+        )
+        .unwrap();
         let rendered = pretty(resolved, 0);
         assert!(rendered.contains(":/new"));
         assert!(!rendered.contains(":/old"));
@@ -3706,7 +3731,7 @@ mod tests {
         let error = resolve_repository_filters(
             &transaction,
             Filter::new().stored("defs/context-only"),
-            source_tree,
+            write_commit(&repo, source_tree, &[], "source"),
             &parser,
         )
         .unwrap_err();
@@ -3743,19 +3768,20 @@ mod tests {
         let transaction = test_transaction(&repo);
         let outer = Filter::new().stored("defs/context");
 
+        let source_commit = write_commit(&repo, source_tree, &[], "source");
         let first_resolver = FixedResolver(first_tree);
         let first_parser = |spec: &str| josh_filter::parse_with_resolver(spec, &first_resolver);
         let first =
-            resolve_repository_filters(&transaction, outer, source_tree, &first_parser).unwrap();
+            resolve_repository_filters(&transaction, outer, source_commit, &first_parser).unwrap();
         let second_resolver = FixedResolver(second_tree);
         let second_parser = |spec: &str| josh_filter::parse_with_resolver(spec, &second_resolver);
         let second =
-            resolve_repository_filters(&transaction, outer, source_tree, &second_parser).unwrap();
+            resolve_repository_filters(&transaction, outer, source_commit, &second_parser).unwrap();
         assert_ne!(first, second);
 
         let static_filter = Filter::new().stored("defs/static");
         let strict =
-            resolve_repository_filters(&transaction, static_filter, source_tree, &parse).unwrap();
+            resolve_repository_filters(&transaction, static_filter, source_commit, &parse).unwrap();
         let reader = tree::read_tree(&transaction, transaction.odb(), source_tree).unwrap();
         let existing = get_stored(
             &transaction,
@@ -3785,7 +3811,7 @@ mod tests {
         let resolved = resolve_repository_filters(
             &transaction,
             Filter::new().workspace("old"),
-            source_tree,
+            write_commit(&repo, source_tree, &[], "source"),
             &parse,
         )
         .unwrap();
@@ -3821,8 +3847,13 @@ mod tests {
             Filter::new(),
         ));
 
-        let resolved =
-            resolve_repository_filters(&transaction, filter, source_tree, &parser).unwrap();
+        let resolved = resolve_repository_filters(
+            &transaction,
+            filter,
+            write_commit(&repo, source_tree, &[], "source"),
+            &parser,
+        )
+        .unwrap();
         assert!(!needs_repository_resolution(resolved));
         let rendered = pretty(resolved, 0);
         assert!(rendered.contains(&baseline_tree.to_string()), "{rendered}");
@@ -3888,7 +3919,7 @@ mod tests {
             ("subtract right", to_filter(Op::Subtract(nop, workspace))),
             (
                 "revision value",
-                to_filter(Op::Rev(vec![(RevMatch::Default, stored)])),
+                to_filter(Op::Rev(vec![(RevMatch::Default, nop)])),
             ),
             ("unapply child", to_filter(Op::Unapply(oid, workspace))),
         ];
@@ -3903,10 +3934,6 @@ mod tests {
         for (case, filter) in [
             ("nonmatching leaf", nop),
             ("inline insertion", inline_insert),
-            (
-                "nonmatching revision",
-                to_filter(Op::Rev(vec![(RevMatch::Default, nop)])),
-            ),
         ] {
             assert!(!needs_repository_resolution(filter), "{case}");
         }

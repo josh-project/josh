@@ -189,11 +189,16 @@ never evaluate shell input. Repository ref names enter committed filters only
 through `--arg`; each revision argument may use Git's full single-revision
 syntax.
 
-Resolution happens once, before compose filtering. The parser lowers every
-expression to the existing concrete object-ID operations, so the canonical
-filter ID and workspace cache key contain the selected OID. Pretty-printing
-therefore prints a hexadecimal OID rather than the original expression, and a
-ref moving after plan construction cannot alter that plan.
+Resolution happens once against the original input commit, before compose squashes
+its history. This includes choosing `:rev(...)` branches, so `:rev(=={@}:/src,_:empty)`
+selects `src` even when the input has parents. Named arguments and ancestry comparisons
+also use the original history. Nested definitions are read from the tree at their point
+in the filter chain without changing that revision context.
+
+Compose applies the resulting concrete filter to a squashed input rather than filtering
+every ancestor. The canonical filter ID records the resolved operations and selected object
+IDs; the workspace cache key is the resulting tree. A ref moving after plan construction
+cannot alter that plan.
 
 Quoted commit-message templates are separate syntax and remain dynamic:
 
